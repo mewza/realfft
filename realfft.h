@@ -1,22 +1,23 @@
 /*-----------------------------------------------------------------------------*\
-**   FFTReal v2.5 -- Real/Complex Forward and Inverse Fast Fourier Transform   **
+**   FFTReal v2.6 -- Real/Complex Forward and Inverse Fast Fourier Transform   **
 **   (c) 2021-2026 Dmitry Boldyrev. All rights reserved.                       **
 **                                                                             **
 **   fftreal.h - Main include header                                           **
-**                                                                              **
-**    Features include:                                                        **
-**        - Advanced intrinsics NEON optimizations                             **
+**                                                                             **
+**   Features include:                                                         **
+**        - Advanced intrinsics neon optimizations                             **
 **        - Arbitrary size and unique_ptr style allocation                     **
 **        - Complex and Real forward / inverse transforms                      **
 **        - Packed and interleaved functions (do_fft, do_fft_complex)          **
-**        - SIMD vector and scalar support (float, double, simd_float8, etc)   **
+**        - simd vector and scalar support (float, double, simd_float8, etc)   **
 **        - 1/N scaling in real_ifft(..., true);                               **
 **        - float/double scalars accelerations with SIMD vectorization         **
+**          (similar to pffffd's)                                              **
 **        - Very small signal round-trip error                                 **
+**        - Sharing internal tables as way to save memory                      **
 **                                                                             **
 **    @contact  E-mail: subband@gmail.com or subband@protonmail.com            **
 **    @home https://github.com/mewza/realfft/                                  **
-**                                                                             *
 \*-----------------------------------------------------------------------------*/
 
 #pragma once
@@ -26,16 +27,21 @@
 #endif 
 #include <mss/const1.h>
 #include <memory>
+#include <mutex>
+#include <vector>
 #include <type_traits>
 
-// Enable FFTReal<float> and FFTReal<double> optimizations
-#define FFTREAL_F1_SIMD   1 
+// One table set per FFT size for the app's lifetime (sharedTable). Defined HERE, ahead of the constructor's #if (2026-11-23: it sat
+// ~2000 lines below it, so the #if read it as 0 and every FFTReal_O built its own tables — ~900 builds per profiled session). 0 = per object.
+#ifndef FFTREAL_SHARED_TABLES
+#define FFTREAL_SHARED_TABLES 1
+#endif
 
 // FFTReal<float> → fft_simd_helpers (2026-10-27, user: "optimizing FFTReal<float> using float8 butterfly and fixing bugs in it"): the passes
 // >= 3 run their conjugate pairs 8 → 4 → 2 lanes → scalar (a pass's run is 2^k − 1: the tail is always 4 + 2 + 1). Mac: float 1.8-2.15×,
 // double 1.5-1.7× at N 512-8192, same results to rounding (float ≤ 1.6e-7, double ≤ 2e-16 relative). T = float / double; 0 = the generic passes.
 #ifndef FFTREAL_F1_SIMD
-#  if defined(__APPLE__) || defined(__ANDROID__)
+#  if defined(__APPLE__) || defined(__ANDROID__) || defined(SR_WEB_FULL)
 #    define FFTREAL_F1_SIMD 1
 #  else
 #    define FFTREAL_F1_SIMD 0
@@ -117,9 +123,15 @@ public:
         yy = alignedAlloc<T>((n + 1) * 2);
         xx = alignedAlloc<T>(n);
         
-        _trigo_lut = std::make_unique<TrigoLookup>(_nbr_bits);
-        _bit_rev_lut = std::make_unique<BitRevLUT>(_nbr_bits, _N);
-        _twiddle_cache = std::make_unique<TwiddleCache>(_nbr_bits, _N2);
+#if FFTREAL_SHARED_TABLES
+        _trigo_lut     = sharedTable<TrigoLookup>(_nbr_bits, _nbr_bits);     // one table set per size for the app's lifetime (see sharedTable)
+        _bit_rev_lut   = sharedTable<BitRevLUT>(_N, _nbr_bits, _N);          // keyed by the length itself (a size-N table)
+        _twiddle_cache = sharedTable<TwiddleCache>(_N, _nbr_bits, _N2);
+#else
+        _trigo_lut = std::make_shared<TrigoLookup>(_nbr_bits);
+        _bit_rev_lut = std::make_shared<BitRevLUT>(_nbr_bits, _N);
+        _twiddle_cache = std::make_shared<TwiddleCache>(_nbr_bits, _N2);
+#endif
     }
     
     ~FFTReal_O() {
@@ -215,12 +227,10 @@ public:
         }
         yy[   0 ] = x[0].re;      // DC
         yy[ _N2 ] = x[_N2].re;    // ✓ Nyquist from input, not forced to 0!
-    
+        
         // NOTE (2026-07-04): hoisted do_ifft_simd_f1/d1_impl dispatch REMOVED — see real_fft note.
         // Dispatch unified on the reference inverse (2026-07-04) — see real_fft note above.
-{
-            do_ifft(yy, y, do_scale);
-        }
+        do_ifft(yy, y, do_scale);
     }
     
     // Complex FFT of N points using two N-point real FFTs
@@ -349,10 +359,11 @@ public:
                 auto nbr_coef = 1 << pass;
                 auto h_nbr_coef = nbr_coef >> 1;
                 auto d_nbr_coef = nbr_coef << 1;
-                
+                const T1 *cosp = _twiddle_cache->get_cos_ptr(pass), *sinp = _twiddle_cache->get_sin_ptr(pass);   // once per pass (2026-11-23)
+
                 // No longer using _trigo_lut directly
                 // auto cos_ptr = _trigo_lut.get_ptr(pass);
-                
+
                 for (auto i = 0; i < _N; i += d_nbr_coef)
                 {
                     auto sf1r = sf + i;
@@ -377,9 +388,9 @@ public:
                         // Using twiddle_cache instead of direct access
                         // const T1 c = cos_ptr [j];                // cos (i*M_PI/nbr_coef);
                         // const T1 s = cos_ptr [h_nbr_coef - j];   // sin (i*M_PI/nbr_coef);
-                        
-                        _twiddle_cache->get_twiddle(pass, j, c, s);
-                        
+
+                        c = cosp[j]; s = sinp[j];                   // = _twiddle_cache->get_twiddle(pass, j, c, s)
+
                         T v = sf2r [j] * c - sf2i [j] * s;
                         dfr [ j] = sf1r [j] + v;
                         dfi [-j] = sf1r [j] - v;                // dfr [nbr_coef - i] =
@@ -489,7 +500,8 @@ public:
                 auto nbr_coef = 1 << pass;
                 auto h_nbr_coef = nbr_coef >> 1;
                 auto d_nbr_coef = nbr_coef << 1;
-                
+                const T1 *cosp = _twiddle_cache->get_cos_ptr(pass), *sinp = _twiddle_cache->get_sin_ptr(pass);   // once per pass (2026-11-23)
+
                 // No longer using _trigo_lut directly
                 // auto cos_ptr = _trigo_lut.get_ptr (pass);
                 
@@ -520,9 +532,9 @@ public:
                         // Using twiddle_cache instead of direct access
                         // auto c = cos_ptr [j];
                         // auto s = cos_ptr [h_nbr_coef - j];
-                        
-                        _twiddle_cache->get_twiddle(pass, j, c, s);
-                        
+
+                        c = cosp[j]; s = sinp[j];               // = _twiddle_cache->get_twiddle(pass, j, c, s)
+
                         auto vr = sfr [j] - sfi [-j];           // - sfr [nbr_coef - j];
                         auto vi = sfi [j] + sfi [nbr_coef - j];
                         
@@ -2084,9 +2096,22 @@ protected:
 
     // Bit-reversal lookup table for FFT without std::vector
     
-    std::unique_ptr<TrigoLookup>   _trigo_lut;
-    std::unique_ptr<BitRevLUT>      _bit_rev_lut;
-    std::unique_ptr<TwiddleCache>  _twiddle_cache;
+    // ⭐ ONE TABLE SET PER SIZE FOR THE APP'S LIFETIME (2026-11-08, user: the bit-reversal table was being rebuilt — ~900 FFTReal objects
+    // at launch, one per IR route the convolver builds, each with its own trig, bit-reversal and twiddle tables). The tables are read-only
+    // once built, so every FFTReal of a size shares them; only the scratch buffers stay per object. Never freed. 0 = a set per object.
+#ifndef FFTREAL_SHARED_TABLES
+#define FFTREAL_SHARED_TABLES 1
+#endif
+    template <class L, class... A> static std::shared_ptr<L> sharedTable(int key, A... a) {
+        static std::mutex mx; static std::vector<std::pair<int, std::shared_ptr<L>>> tabs;
+        std::lock_guard<std::mutex> g(mx);
+        for (auto &e : tabs) if (e.first == key) return e.second;
+        tabs.emplace_back(key, std::make_shared<L>(a...));
+        return tabs.back().second;
+    }
+    std::shared_ptr<TrigoLookup>   _trigo_lut;
+    std::shared_ptr<BitRevLUT>      _bit_rev_lut;
+    std::shared_ptr<TwiddleCache>  _twiddle_cache;
     
 #if FFT_USE_NEON
     
