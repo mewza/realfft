@@ -1,9 +1,9 @@
-<b>FFTReal 2.5   --  The most optimized and versitile SIMD vector or scalar forward/inverse FFT real/complex
+<b>FFTReal 2.7   --  The most optimized and versatile SIMD vector or scalar forward/inverse FFT real/complex
                   transform developed by the Russian-American software engineer and the inventor of MacAmp and Winamp<b>
 
-<b>NEW (v1.67):</b> Updated to v2.1 (Fixed NEON compilation issue with Xcode v26.1 (17B54))
-                    for some reason .f[2] and .f[4] suddenly stopped working and had to be replaced
-                    with (float*)addr + 2, + 4 throughout entire NEON code. God knows?
+<b>NEW (v2.6):</b> Added shared tables to reduce footprint in multiple use within same code tree. Added
+                   F2/D2/F4/D4 optimizations using vector F8/D8, same technique as for scalars F1/D1 before that,
+                   pffft's style
 
 How to reach me: 
             Dmitry Boldyrev <subband@gmail.com> or 
