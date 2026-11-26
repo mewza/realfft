@@ -1,6 +1,6 @@
 /*-----------------------------------------------------------------------------*\
-**   FFTReal v2.6 -- Real/Complex Forward and Inverse Fast Fourier Transform   **
-**   (c) 2021-2026 Dmitry Boldyrev. All rights reserved.                       **
+**   FFTReal v2.7 -- Real/Complex Forward and Inverse Fast Fourier Transform   **
+**   © 2021-2026 Dmitry Boldyrev. All rights reserved.                       **
 **                                                                             **
 **   fftreal.h - Main include header                                           **
 **                                                                             **
@@ -11,8 +11,10 @@
 **        - Packed and interleaved functions (do_fft, do_fft_complex)          **
 **        - simd vector and scalar support (float, double, simd_float8, etc)   **
 **        - 1/N scaling in real_ifft(..., true);                               **
-**        - float/double scalars accelerations with SIMD vectorization         **
-**          (similar to pffffd's)                                              **
+**        - float/double scalars and F2/D2, F4/D4 accelerations with SIMD      **
+**          vectorization (similar to pffffd's): F2/F4 run as F8, D2/D4 as D8  **
+**        - double transforms (D1/D2/D4/D8) use a full-precision sqrt(1/2)     **
+**          (SQ2_2D): round trip ~1e-15 instead of ~3e-8                       **
 **        - Very small signal round-trip error                                 **
 **        - Sharing internal tables as way to save memory                      **
 **                                                                             **
@@ -30,16 +32,12 @@
 #include <mutex>
 #include <vector>
 #include <type_traits>
+#include <utility>
 
-// One table set per FFT size for the app's lifetime (sharedTable). Defined HERE, ahead of the constructor's #if (2026-11-23: it sat
-// ~2000 lines below it, so the #if read it as 0 and every FFTReal_O built its own tables — ~900 builds per profiled session). 0 = per object.
 #ifndef FFTREAL_SHARED_TABLES
 #define FFTREAL_SHARED_TABLES 1
 #endif
 
-// FFTReal<float> → fft_simd_helpers (2026-10-27, user: "optimizing FFTReal<float> using float8 butterfly and fixing bugs in it"): the passes
-// >= 3 run their conjugate pairs 8 → 4 → 2 lanes → scalar (a pass's run is 2^k − 1: the tail is always 4 + 2 + 1). Mac: float 1.8-2.15×,
-// double 1.5-1.7× at N 512-8192, same results to rounding (float ≤ 1.6e-7, double ≤ 2e-16 relative). T = float / double; 0 = the generic passes.
 #ifndef FFTREAL_F1_SIMD
 #  if defined(__APPLE__) || defined(__ANDROID__) || defined(SR_WEB_FULL)
 #    define FFTREAL_F1_SIMD 1
@@ -48,10 +46,21 @@
 #  endif
 #endif
 
+
+#ifndef FFTREAL_LANES_SIMD
+#  define FFTREAL_LANES_SIMD FFTREAL_F1_SIMD
+#endif
+
+
+#ifndef FFTREAL_SQ2_EXACT
+#  define FFTREAL_SQ2_EXACT 1
+#endif
+
 // Real arm64+NEON: Apple (TARGET_CPU_ARM64) OR Android (__aarch64__). Additive Android branch — iOS
 // and WASM are unaffected (neither defines __ANDROID__ with __aarch64__). Lights up the SIMD FFT on
 // Android, which otherwise fell through to the (much slower) scalar path. <simd/simd.h> is shimmed
 // (wasm/shim/simd/simd.h) and <arm_neon.h> is native on the NDK.
+
 #if ((!TARGET_OS_MACCATALYST && TARGET_CPU_ARM64 && defined(__ARM_NEON)) \
  || (defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON))) \
  && !defined(FFT_FORCE_SCALAR)   /* FFT_FORCE_SCALAR: harness-only A/B knob (never defined in builds) */
@@ -64,20 +73,15 @@
 #pragma message("FFTReal: compiling with NEON optimizations")
 #endif // arm64 + NEON (Apple or Android)
 
-#include "fht.h"
-
-// Option: FHTReal, FFTReal_O
-#define FFTReal FFTReal_O
-
 namespace fft_simd_helpers {
 
-inline void do_fft_simd_f1_impl(const float* x, float* f, int N, int nbr_bits,
-                       const int* bit_rev_lut, float* buffer_ptr,
-                       void* twiddle_cache_ptr);
+inline void do_fft_simd_f1_impl(const float* _Nonnull x, float* _Nonnull f, int N, int nbr_bits,
+                       const int* _Nonnull bit_rev_lut, float* _Nonnull buffer_ptr,
+                       void* _Nonnull twiddle_cache_ptr);
 
-inline void do_fft_simd_d1_impl(const double* x, double* f, int N, int nbr_bits,
-                       const int* bit_rev_lut, double* buffer_ptr,
-                       void* twiddle_cache_ptr);
+inline void do_fft_simd_d1_impl(const double* _Nonnull x, double* _Nonnull f, int N, int nbr_bits,
+                       const int* _Nonnull bit_rev_lut, double* _Nonnull buffer_ptr,
+                       void* _Nonnull twiddle_cache_ptr);
 
 inline void do_ifft_simd_d1_impl(double* _Nonnull f, double* _Nonnull x, int N,
                         int nbr_bits, const int* _Nonnull bit_rev_lut,
@@ -91,19 +95,56 @@ inline void do_ifft_simd_f1_impl(float* _Nonnull f, float* _Nonnull x, int N,
                         void* _Nonnull twiddle_cache_ptr,
                         bool do_scale);
 
-} // namespace fft_simd_helpers
+template <class S>
+inline constexpr S fr_sq2_2 = (S)((std::is_same_v<S, double> && FFTREAL_SQ2_EXACT) ? SQ2_2D : (double)SQ2_2);
+
+template <class T, class T1>
+inline constexpr bool fr_lanes_type = !std::is_same_v<T, T1> && (std::is_same_v<T1, float> || std::is_same_v<T1, double>) && (sizeof(T) == 2 * sizeof(T1) || sizeof(T) == 4 * sizeof(T1)) && SimdSize<T> * sizeof(T1) == sizeof(T);
+
+template <class T, class T1>
+inline constexpr int fr_lanes_min_bits = (std::is_same_v<T1, double> && sizeof(T) == 2 * sizeof(T1)) ? 6 : 5;
+
+
+template <class TW> inline void do_fft_simd_f2_impl(const float* _Nonnull x, float* _Nonnull f, int N, int nbr_bits,
+                       const int* _Nonnull bit_rev_lut, float* _Nonnull buffer_ptr,
+                       const TW* _Nonnull twiddle_cache);
+template <class TW> inline void do_fft_simd_f4_impl(const float* _Nonnull x, float* _Nonnull f, int N, int nbr_bits,
+                       const int* _Nonnull bit_rev_lut, float* _Nonnull buffer_ptr,
+                       const TW* _Nonnull twiddle_cache);
+template <class TW> inline void do_fft_simd_d2_impl(const double* _Nonnull x, double* _Nonnull f, int N, int nbr_bits,
+                       const int* _Nonnull bit_rev_lut, double* _Nonnull buffer_ptr,
+                       const TW* _Nonnull twiddle_cache);
+template <class TW> inline void do_fft_simd_d4_impl(const double* _Nonnull x, double* _Nonnull f, int N, int nbr_bits,
+                       const int* _Nonnull bit_rev_lut, double* _Nonnull buffer_ptr,
+                       const TW* _Nonnull twiddle_cache);
+template <class TW> inline void do_ifft_simd_f2_impl(float* _Nonnull f, float* _Nonnull x, int N,
+                        int nbr_bits, const int* _Nonnull bit_rev_lut,
+                        float* _Nonnull buffer_ptr,
+                        const TW* _Nonnull twiddle_cache,
+                        bool do_scale);
+template <class TW> inline void do_ifft_simd_f4_impl(float* _Nonnull f, float* _Nonnull x, int N,
+                        int nbr_bits, const int* _Nonnull bit_rev_lut,
+                        float* _Nonnull buffer_ptr,
+                        const TW* _Nonnull twiddle_cache,
+                        bool do_scale);
+template <class TW> inline void do_ifft_simd_d2_impl(double* _Nonnull f, double* _Nonnull x, int N,
+                        int nbr_bits, const int* _Nonnull bit_rev_lut,
+                        double* _Nonnull buffer_ptr,
+                        const TW* _Nonnull twiddle_cache,
+                        bool do_scale);
+template <class TW> inline void do_ifft_simd_d4_impl(double* _Nonnull f, double* _Nonnull x, int N,
+                        int nbr_bits, const int* _Nonnull bit_rev_lut,
+                        double* _Nonnull buffer_ptr,
+                        const TW* _Nonnull twiddle_cache,
+                        bool do_scale);
+}
 
 template <typename T>
-class FFTReal_O
-{
+class FFTReal {
     using T1 = SimdBase<T>;
     using cmplxTT = cmplxT<T>;
     
-    int _nbr_bits = 0;
-    int _N2 = 0;
-    int _N = 0;
-    
-    static constexpr unsigned floorlog2(unsigned x) {
+    inline static constexpr unsigned floorlog2(unsigned x) {
         return (x == 1) ? 0 : 1 + floorlog2(x >> 1);
     }
     
@@ -113,19 +154,20 @@ protected:
     T*_Nullable yy = nullptr;
     T*_Nullable xx = nullptr;
     
+    int _nbr_bits = 0;
+    int _N2 = 0;
+    int _N = 0;
+    
 public:
-    FFTReal_O(int n) :
-    _N(n),
-    _N2(n/2),
-    _nbr_bits(floorlog2(n))
+    FFTReal(int n) : _N(n), _N2(n/2), _nbr_bits(floorlog2(n))
     {
         buffer_ptr = alignedAlloc<T>((n + 1) * 2);
         yy = alignedAlloc<T>((n + 1) * 2);
         xx = alignedAlloc<T>(n);
         
 #if FFTREAL_SHARED_TABLES
-        _trigo_lut     = sharedTable<TrigoLookup>(_nbr_bits, _nbr_bits);     // one table set per size for the app's lifetime (see sharedTable)
-        _bit_rev_lut   = sharedTable<BitRevLUT>(_N, _nbr_bits, _N);          // keyed by the length itself (a size-N table)
+        _trigo_lut = sharedTable<TrigoLookup>(_nbr_bits, _nbr_bits);     // one table set per size for the app's lifetime (see sharedTable)
+        _bit_rev_lut = sharedTable<BitRevLUT>(_N, _nbr_bits, _N);          // keyed by the length itself (a size-N table)
         _twiddle_cache = sharedTable<TwiddleCache>(_N, _nbr_bits, _N2);
 #else
         _trigo_lut = std::make_shared<TrigoLookup>(_nbr_bits);
@@ -134,7 +176,7 @@ public:
 #endif
     }
     
-    ~FFTReal_O() {
+    ~FFTReal() {
         alignedFree(buffer_ptr);
         alignedFree(yy);
         alignedFree(xx);
@@ -174,29 +216,8 @@ public:
         } else {
             memcpy(xx, x, _N * sizeof(T));
         }
-        // NOTE (2026-07-04): the hoisted do_fft_simd_f1/d1_impl dispatch is REMOVED — those impls
-        // produce a WRONG transform (sine → scattered bins; ifft∘fft = quarter-swap permutation;
-        // proven vs exact DFT at every N). They also put the IR-partition spectra (_av, float) in a
-        // different basis than the realtime signal spectra (_av8, 8-wide do_fft) — the partitioned
-        // MAC then multiplies mismatched bases = the block-locked convolver artifacts. float/double
-        // now use do_fft_neon_f1/d1 (verified) or the reference do_fft().
-        // ============================================================================
-        // DISPATCH UNIFIED ON THE REFERENCE TRANSFORM (2026-07-04) — measured verdicts:
-        //   do_fft_simd_f1/d1_impl, do_fft_neon_f1/d1  : BROKEN (sine scatters across bins;
-        //       ifft∘fft = quarter-swap permutation; proven vs exact DFT at N=8..32768)
-        //   do_fft_neon_f2/f4/d2/d4                    : BROKEN (50-70%% rel error vs DFT)
-        //   do_fft_neon_f8/d8                          : mathematically OK, but exactly as
-        //       fast as the reference (measured 256..16384) and their results were ALWAYS
-        //       overwritten by the trailing reference call anyway (the old `else` bound only
-        //       to the f1/d1 chain) — so nothing ever shipped their output.
-        // The reference do_fft/do_ifft is what every platform has effectively been running
-        // for vector types all along; float/double joining it is the only audible change
-        // (it FIXES IR-load partitions, IR preprocessing, and EAX3D ScalarFFT users).
-        // The variant implementations remain below, unused, for reference/repair.
-        // ============================================================================
-        {
-            do_fft(xx, yy);
-        }
+      
+        do_fft(xx, yy);
         if (do_scale) mul *= 1./(T1)_N;
         
         y[0] = cmplxTT(yy[0], 0.0) * mul;           // DC
@@ -228,14 +249,13 @@ public:
         yy[   0 ] = x[0].re;      // DC
         yy[ _N2 ] = x[_N2].re;    // ✓ Nyquist from input, not forced to 0!
         
-        // NOTE (2026-07-04): hoisted do_ifft_simd_f1/d1_impl dispatch REMOVED — see real_fft note.
-        // Dispatch unified on the reference inverse (2026-07-04) — see real_fft note above.
         do_ifft(yy, y, do_scale);
     }
     
     // Complex FFT of N points using two N-point real FFTs
     // Input/output: data[2*N] interleaved as [re0,im0,re1,im1,...]
-    void do_fft_complex(cmplxTT* __restrict__ data, T* __restrict__ temp_buffer) {
+    
+    void do_fft_complex(cmplxTT* _Nonnull __restrict__ data, T* _Nonnull __restrict__ temp_buffer) {
         const int N = _N;
         const int N2 = N / 2;
         
@@ -289,18 +309,46 @@ public:
     }
     
     // Convenience overloads for interleaved T*
-    void do_fft_complex(T* __restrict__ data, T* __restrict__ temp_buffer) {
+    void do_fft_complex(T* _Nonnull __restrict__ data, T* _Nonnull __restrict__ temp_buffer) {
         do_fft_complex(reinterpret_cast<cmplxTT*>(data), temp_buffer);
     }
 
-    
     // Forward real FFT
     void do_fft(const T *_Nonnull x, T *_Nonnull f) {
 #if FFTREAL_F1_SIMD
         if constexpr (std::is_same_v<T, float>) {
-            if (_nbr_bits > 2) { fft_simd_helpers::do_fft_simd_f1_impl(x, f, _N, _nbr_bits, _bit_rev_lut->get_ptr(), buffer_ptr, _twiddle_cache.get()); return; }
+            if (_nbr_bits > 2) {
+                fft_simd_helpers::do_fft_simd_f1_impl(x, f, _N, _nbr_bits, _bit_rev_lut->get_ptr(), buffer_ptr, _twiddle_cache.get());
+                return;
+            }
         } else if constexpr (std::is_same_v<T, double>) {
-            if (_nbr_bits > 2) { fft_simd_helpers::do_fft_simd_d1_impl(x, f, _N, _nbr_bits, _bit_rev_lut->get_ptr(), buffer_ptr, _twiddle_cache.get()); return; }
+            if (_nbr_bits > 2) {
+                fft_simd_helpers::do_fft_simd_d1_impl(x, f, _N, _nbr_bits, _bit_rev_lut->get_ptr(), buffer_ptr, _twiddle_cache.get());
+                return;
+            }
+        }
+#endif
+#if FFTREAL_LANES_SIMD
+        if constexpr (fft_simd_helpers::fr_lanes_type<T, T1>) {
+            if (_nbr_bits >= fft_simd_helpers::fr_lanes_min_bits<T, T1>) {
+                constexpr int L = (int)(sizeof(T) / sizeof(T1));
+                const T1 *xs = (const T1 *)x;
+                T1 *fs = (T1 *)f, *bs = (T1 *)buffer_ptr;
+                const int *lut = _bit_rev_lut->get_ptr();
+                const auto *tw = _twiddle_cache.get();
+                if constexpr (std::is_same_v<T1, float>) {
+                    if constexpr (L == 2)
+                        fft_simd_helpers::do_fft_simd_f2_impl(xs, fs, _N, _nbr_bits, lut, bs, tw);
+                    else
+                        fft_simd_helpers::do_fft_simd_f4_impl(xs, fs, _N, _nbr_bits, lut, bs, tw);
+                } else {
+                    if constexpr (L == 2)
+                        fft_simd_helpers::do_fft_simd_d2_impl(xs, fs, _N, _nbr_bits, lut, bs, tw);
+                    else
+                        fft_simd_helpers::do_fft_simd_d4_impl(xs, fs, _N, _nbr_bits, lut, bs, tw);
+                }
+                return;
+            }
         }
 #endif
         T1 c, s;
@@ -343,11 +391,11 @@ public:
                 sf2 [2] = df2 [2];
                 sf2 [6] = df2 [6];
                 
-                T v = (df2 [5] - df2 [7]) * SQ2_2;
+                T v = (df2 [5] - df2 [7]) * fft_simd_helpers::fr_sq2_2<T1>;
                 sf2 [1] = df2 [1] + v;
                 sf2 [3] = df2 [1] - v;
                 
-                v = (df2 [5] + df2 [7]) * SQ2_2;
+                v = (df2 [5] + df2 [7]) * fft_simd_helpers::fr_sq2_2<T1>;
                 sf2 [5] = v + df2 [3];
                 sf2 [7] = v - df2 [3];
             }
@@ -359,7 +407,7 @@ public:
                 auto nbr_coef = 1 << pass;
                 auto h_nbr_coef = nbr_coef >> 1;
                 auto d_nbr_coef = nbr_coef << 1;
-                const T1 *cosp = _twiddle_cache->get_cos_ptr(pass), *sinp = _twiddle_cache->get_sin_ptr(pass);   // once per pass (2026-11-23)
+                const T1 *cosp = _twiddle_cache->get_cos_ptr(pass), *sinp = _twiddle_cache->get_sin_ptr(pass);
 
                 // No longer using _trigo_lut directly
                 // auto cos_ptr = _trigo_lut.get_ptr(pass);
@@ -433,9 +481,9 @@ public:
         // for (int i = _N2 + 1; i < _N; i++) { f[i] = -f[i]; }
     }
     
-    
     // Inverse complex FFT
-    void do_ifft_complex(cmplxTT* __restrict__ data, T* __restrict__ temp_buffer) {
+    
+    void do_ifft_complex(cmplxTT* _Nonnull __restrict__ data, T* _Nonnull __restrict__ temp_buffer) {
         const int N = _N;
         const T1 scale = T1(1.0) / T1(N);
         
@@ -454,7 +502,7 @@ public:
             data[n] = data[n].conj() * scale;
         }
     }
-    void do_ifft_complex(T* __restrict__ data, T* __restrict__ temp_buffer) {
+    void do_ifft_complex(T* _Nonnull __restrict__ data, T* _Nonnull __restrict__ temp_buffer) {
         do_ifft_complex(reinterpret_cast<cmplxTT*>(data), temp_buffer);
     }
     
@@ -470,6 +518,20 @@ public:
             if (_nbr_bits > 2) { fft_simd_helpers::do_ifft_simd_f1_impl(f, x, _N, _nbr_bits, _bit_rev_lut->get_ptr(), buffer_ptr, _twiddle_cache.get(), do_scale); return; }
         } else if constexpr (std::is_same_v<T, double>) {
             if (_nbr_bits > 2) { fft_simd_helpers::do_ifft_simd_d1_impl(f, x, _N, _nbr_bits, _bit_rev_lut->get_ptr(), buffer_ptr, _twiddle_cache.get(), do_scale); return; }
+        }
+#endif
+#if FFTREAL_LANES_SIMD
+        if constexpr (fft_simd_helpers::fr_lanes_type<T, T1>) {
+            if (_nbr_bits >= fft_simd_helpers::fr_lanes_min_bits<T, T1>) {
+                constexpr int L = (int)(sizeof(T) / sizeof(T1));
+                T1 *fs = (T1 *)f, *xs = (T1 *)x, *bs = (T1 *)buffer_ptr;
+                const int *lut = _bit_rev_lut->get_ptr(); const auto *tw = _twiddle_cache.get();
+                if constexpr (std::is_same_v<T1, float>) { if constexpr (L == 2) fft_simd_helpers::do_ifft_simd_f2_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale);
+                                                           else              fft_simd_helpers::do_ifft_simd_f4_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale); }
+                else                                     { if constexpr (L == 2) fft_simd_helpers::do_ifft_simd_d2_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale);
+                                                           else              fft_simd_helpers::do_ifft_simd_d4_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale); }
+                return;
+            }
         }
 #endif
         
@@ -500,7 +562,7 @@ public:
                 auto nbr_coef = 1 << pass;
                 auto h_nbr_coef = nbr_coef >> 1;
                 auto d_nbr_coef = nbr_coef << 1;
-                const T1 *cosp = _twiddle_cache->get_cos_ptr(pass), *sinp = _twiddle_cache->get_sin_ptr(pass);   // once per pass (2026-11-23)
+                const T1 *cosp = _twiddle_cache->get_cos_ptr(pass), *sinp = _twiddle_cache->get_sin_ptr(pass);
 
                 // No longer using _trigo_lut directly
                 // auto cos_ptr = _trigo_lut.get_ptr (pass);
@@ -555,7 +617,7 @@ public:
             }
             
             // Antepenultimate pass
-            const T sq2_2 = SQ2_2;
+            const T sq2_2 = fft_simd_helpers::fr_sq2_2<T1>;
             for (auto i = 0; i < _N; i += 8)
             {
                 auto df2 = &df [i];
@@ -627,7 +689,7 @@ public:
         // for (int i = _N2 + 1; i < _N; i++) { f[i] = -f[i]; }
     }
     
-    FFTReal_O(FFTReal_O&& other) noexcept :
+    FFTReal(FFTReal&& other) noexcept :
     _nbr_bits(other._nbr_bits),
     _N2(other._N2),
     _N(other._N),
@@ -644,7 +706,7 @@ public:
     }
     
     // Implement move assignment
-    FFTReal_O& operator=(FFTReal_O&& other) noexcept {
+    FFTReal& operator=(FFTReal&& other) noexcept {
         if (this != &other) {
             alignedFree(buffer_ptr);
             alignedFree(yy);
@@ -668,8 +730,8 @@ public:
     }
     
     // Delete copy constructor and assignment to avoid double-free issues
-    FFTReal_O(const FFTReal_O&) = delete;
-    FFTReal_O& operator=(const FFTReal_O&) = delete;
+    FFTReal(const FFTReal&) = delete;
+    FFTReal& operator=(const FFTReal&) = delete;
     
     inline void do_rescale(T *_Nonnull x) const {
         const T1 mul = 1./(T1)_N;
@@ -766,11 +828,11 @@ public:
         }
         
         // Get raw pointers for a pass (for SIMD vector loads)
-        inline const T1* get_cos_ptr(int pass) const {
+        inline const T1* _Nonnull get_cos_ptr(int pass) const {
             return cos_data + pass_offsets[pass];
         }
         
-        inline const T1* get_sin_ptr(int pass) const {
+        inline const T1* _Nonnull get_sin_ptr(int pass) const {
             return sin_data + pass_offsets[pass];
         }
         
@@ -827,7 +889,7 @@ protected:
     // SIMD-Accelerated Helper Functions for FFTReal<float>
     // These operate on 8 consecutive samples using simd_float8 internally
     
-    static inline void butterfly_8way(float* a, float* b, int stride) {
+    static inline void butterfly_8way(float* _Nonnull a, float* _Nonnull b, int stride) {
         // Load 8 consecutive samples from each array
         simd_float8 va, vb;
         for (int i = 0; i < 8; i++) {
@@ -847,9 +909,9 @@ protected:
     }
     
     static inline void complex_mul_8way(
-        float* re_out, float* im_out,
-        const float* re_a, const float* im_a,
-        const float* re_b, const float* im_b,
+        float* _Nonnull re_out, float* _Nonnull im_out,
+        const float* _Nonnull re_a, const float* _Nonnull im_a,
+        const float* _Nonnull re_b, const float* _Nonnull im_b,
         int stride)
     {
         simd_float8 vra, via, vrb, vib;
@@ -875,8 +937,8 @@ protected:
     }
     
     static inline void apply_twiddle_8way(
-        float* re, float* im,
-        const T1* cos_ptr, const T1* sin_ptr,
+        float* _Nonnull re, float* _Nonnull im,
+        const T1* _Nonnull cos_ptr, const T1* _Nonnull sin_ptr,
         int offset, int stride)
     {
         simd_float8 vre, vim, vcos, vsin;
@@ -1139,7 +1201,7 @@ protected:
         // for (int i = _N2 + 1; i < _N; i++) { f[i] = -f[i]; }
     }
     
-    void do_ifft_simd_f1_accel(float* f, float* x, bool do_scale) {
+    void do_ifft_simd_f1_accel(float* _Nonnull f, float* _Nonnull x, bool do_scale) {
         T1 c, s;
         const float c2 = 2.0f;
         float mul = 1.0f;
@@ -1392,7 +1454,7 @@ protected:
     
     // Helper: Process 4-way vectorized butterfly (for double)
     
-    static inline void butterfly_4way_d(double* a, double* b, int stride) {
+    static inline void butterfly_4way_d(double* _Nonnull a, double* _Nonnull b, int stride) {
         // Load 4 consecutive samples from each array
         simd_double4 va, vb;
         for (int i = 0; i < 4; i++) {
@@ -1415,9 +1477,9 @@ protected:
     // Helper: Vectorized complex multiply (4 complex pairs at once)
     
     static inline void complex_mul_4way_d(
-        double* re_out, double* im_out,
-        const double* re_a, const double* im_a,
-        const double* re_b, const double* im_b,
+        double* _Nonnull re_out, double* _Nonnull im_out,
+        const double* _Nonnull re_a, const double* _Nonnull im_a,
+        const double* _Nonnull re_b, const double* _Nonnull im_b,
         int stride)
     {
         simd_double4 vra, via, vrb, vib;
@@ -1445,8 +1507,8 @@ protected:
     // Helper: Vectorized twiddle factor application
     
     static inline void apply_twiddle_4way_d(
-        double* re, double* im,
-        const T1* cos_ptr, const T1* sin_ptr,
+        double* _Nonnull re, double* _Nonnull im,
+        const T1* _Nonnull cos_ptr, const T1* _Nonnull sin_ptr,
         int offset, int stride)
     {
         simd_double4 vre, vim, vcos, vsin;
@@ -1473,7 +1535,7 @@ protected:
     
     // SIMD-Accelerated Forward FFT for double
     
-    void do_fft_simd_d1_accel(const double* x, double* f) {
+    void do_fft_simd_d1_accel(const double* _Nonnull x, double* _Nonnull f) {
         T1 c, s;
         
         if (_nbr_bits > 2) {
@@ -1710,7 +1772,7 @@ protected:
     }
     // SIMD-Accelerated Inverse FFT for double
     
-    void do_ifft_simd_d1_accel(double* f, double* x, bool do_scale) {
+    void do_ifft_simd_d1_accel(double* _Nonnull f, double* _Nonnull x, bool do_scale) {
         T1 c, s;
         const double c2 = 2.0;
         double mul = 1.0;
@@ -1974,7 +2036,7 @@ protected:
             int total_coef = 0;
             
             // Allocate with alignment
-            offsets = FFTReal_O::alignedAlloc<int>(nbr_bits + 1);
+            offsets = FFTReal::alignedAlloc<int>(nbr_bits + 1);
             
             // Calculate total size needed
             for (int pass = 0; pass < nbr_bits; pass++) {
@@ -1984,7 +2046,7 @@ protected:
             }
             offsets[nbr_bits] = total_coef;
             
-            cos_data = FFTReal_O::alignedAlloc<T1>(total_coef);
+            cos_data = FFTReal::alignedAlloc<T1>(total_coef);
             
             // Calculate and store trig values in flat array
             for (int pass = 0; pass < nbr_bits; pass++) {
@@ -1999,8 +2061,8 @@ protected:
         }
         
         ~TrigoLookup() {
-            FFTReal_O::alignedFree(offsets);
-            FFTReal_O::alignedFree(cos_data);
+            FFTReal::alignedFree(offsets);
+            FFTReal::alignedFree(cos_data);
         }
         
         // Get pointer to the cosine values for a specific pass
@@ -2046,7 +2108,7 @@ protected:
         int N{0}, nbr_bits{0};
     public:
         BitRevLUT(int bits, int n) : nbr_bits(bits), N(n) {
-            indices = FFTReal_O::alignedAlloc<int>(N);
+            indices = FFTReal::alignedAlloc<int>(N);
             for (int i = 0; i < N; i++) {
                 int rev = 0;
                 for (int j = 0; j < nbr_bits; j++) {
@@ -2090,15 +2152,12 @@ protected:
         BitRevLUT& operator=(const BitRevLUT&) = delete;
         
         ~BitRevLUT() {
-            FFTReal_O::alignedFree(indices);
+            FFTReal::alignedFree(indices);
         }
     };
 
     // Bit-reversal lookup table for FFT without std::vector
     
-    // ⭐ ONE TABLE SET PER SIZE FOR THE APP'S LIFETIME (2026-11-08, user: the bit-reversal table was being rebuilt — ~900 FFTReal objects
-    // at launch, one per IR route the convolver builds, each with its own trig, bit-reversal and twiddle tables). The tables are read-only
-    // once built, so every FFTReal of a size shares them; only the scratch buffers stay per object. Never freed. 0 = a set per object.
 #ifndef FFTREAL_SHARED_TABLES
 #define FFTREAL_SHARED_TABLES 1
 #endif
@@ -7751,11 +7810,6 @@ protected:
 
 namespace fft_simd_helpers {
 
-// FFTReal's passes with the conjugate-pair butterflies 8 wide (2026-10-27, user: "optimizing FFTReal<float> using float8 butterfly and fixing
-// bugs in it"). Same layout, twiddles and pass order as FFTReal_O::do_fft / do_ifft: in every pass >= 3 the pairs j = 1 … h-1 are contiguous
-// runs, so they load as 8 / 4 / 2 lanes (the run is 2^k − 1: the tail after the 8-wide chunks is always 4 + 2 + 1) and the two mirrored
-// outputs (dfi[-j], dfi[nbr-j]) go out lane-reversed. One template for float and double. Fixed: the old forward helpers' passes 1+2 paired
-// x0±x2 (wrong — FFTReal pairs x0±x1, x2±x3); the old inverse ran its last pass twice (the scalar loop restarted at 0).
 template <class S, int W> using fr_v = S __attribute__((ext_vector_type(W)));
 template <class S, int W> static inline fr_v<S, W> fr_ld(const S *p) { fr_v<S, W> v; __builtin_memcpy(&v, p, sizeof v); return v; }
 template <class S, int W> static inline void fr_st(S *p, fr_v<S, W> v) { __builtin_memcpy(p, &v, sizeof v); }
@@ -7802,15 +7856,11 @@ template <class S> static inline void fr_tr4(fr_v<S, 4> a, fr_v<S, 4> b, fr_v<S,
     r0 = __builtin_shufflevector(t0, t2, 0, 1, 4, 5); r1 = __builtin_shufflevector(t0, t2, 2, 3, 6, 7);
     r2 = __builtin_shufflevector(t1, t3, 0, 1, 4, 5); r3 = __builtin_shufflevector(t1, t3, 2, 3, 6, 7);
 }
-// PASSES 1 + 2 + 3 FUSED, pffft-style (2026-10-27, user: "go for it"): lut[4g + k] = base(g) + {0, N/2, N/4, 3N/4}[k] and the group pass 3
-// pairs with g (g + 1) sits at base(g) + N/8, so looping over the BASES (not the groups) makes every input load contiguous: 4 groups per step
-// = 8 float4 loads, the radix-4 + pass-3 butterflies in lanes, a 4×4 transpose, two stores per group at 4·g (= g's 8-group in sf, where
-// pass 3 wrote it). Same arithmetic per element as the scalar passes. N >= 32.
 template <class S, int W>                                                   // W = 4 or 8 bases per step
 static inline void fr_fwd_first3(const S *x, S *sf, int N, const int *lut) {
     using V = fr_v<S, W>;
     const int Q = N >> 2, E = N >> 3;
-    const S sq2 = SQ2_2;
+    const S sq2 = fr_sq2_2<S>;
     for (int b = 0; b < E; b += W) {
         const V x0 = fr_ld<S, W>(x + b),     x1 = fr_ld<S, W>(x + b + 2 * Q),     x2 = fr_ld<S, W>(x + b + Q),     x3 = fr_ld<S, W>(x + b + 3 * Q);
         const V y0 = fr_ld<S, W>(x + b + E), y1 = fr_ld<S, W>(x + b + E + 2 * Q), y2 = fr_ld<S, W>(x + b + E + Q), y3 = fr_ld<S, W>(x + b + E + 3 * Q);
@@ -7840,7 +7890,7 @@ template <class S, int W>
 static inline void fr_inv_last3(const S *sf, S *x, int N, const int *lut, S mul) {
     using V = fr_v<S, W>;
     const int Q = N >> 2, E = N >> 3;
-    const S sq2 = SQ2_2, c2 = 2.0;
+    const S sq2 = fr_sq2_2<S>, c2 = 2.0;
     for (int b = 0; b < E; b += W) {
         V s0, s1, s2, s3, s4, s5, s6, s7;
         for (int h = 0; h < W; h += 4) {                                     // 4 lanes per 4×4 transpose
@@ -7865,7 +7915,7 @@ static inline void fr_inv_last3(const S *sf, S *x, int N, const int *lut, S mul)
 }
 
 template <class S>
-static inline void fr_fft(const S *x, S *f, int N, int nbr_bits, const int *lut, S *buffer_ptr, const typename FFTReal_O<S>::TwiddleCache *tw) {
+static inline void fr_fft(const S *x, S *f, int N, int nbr_bits, const int *lut, S *buffer_ptr, const typename FFTReal<S>::TwiddleCache *tw) {
     if (nbr_bits > 2) {
         S *sf, *df;
         if (nbr_bits & 1) { df = buffer_ptr; sf = f; } else { df = f; sf = buffer_ptr; }
@@ -7880,7 +7930,7 @@ static inline void fr_fft(const S *x, S *f, int N, int nbr_bits, const int *lut,
                 d2[2] = x0 + x1 - x2 - x3;
                 d2[3] = x2 - x3;
             }
-            const S sq2 = SQ2_2;
+            const S sq2 = fr_sq2_2<S>;
             for (int i = 0; i < N; i += 8) {                                // pass 3
                 S *s2 = sf + i; const S *d2 = df + i;
                 s2[0] = d2[0] + d2[4]; s2[4] = d2[0] - d2[4]; s2[2] = d2[2]; s2[6] = d2[6];
@@ -7924,7 +7974,7 @@ static inline void fr_fft(const S *x, S *f, int N, int nbr_bits, const int *lut,
     }
 }
 template <class S>
-static inline void fr_ifft(S *f, S *x, int N, int nbr_bits, const int *lut_ptr, S *buffer_ptr, const typename FFTReal_O<S>::TwiddleCache *tw, bool do_scale) {
+static inline void fr_ifft(S *f, S *x, int N, int nbr_bits, const int *lut_ptr, S *buffer_ptr, const typename FFTReal<S>::TwiddleCache *tw, bool do_scale) {
     const S c2 = 2.0;
     const S mul = do_scale ? S(1) / (S)N : S(1);
     if (nbr_bits > 2) {
@@ -7956,7 +8006,7 @@ static inline void fr_ifft(S *f, S *x, int N, int nbr_bits, const int *lut_ptr, 
             else { sf = df; df = df_temp; }
         }
         if (fused) { if (N >= 64) fr_inv_last3<S, 8>(sf, x, N, lut_ptr, mul); else fr_inv_last3<S, 4>(sf, x, N, lut_ptr, mul); return; }
-        const S sq2 = SQ2_2;
+        const S sq2 = fr_sq2_2<S>;
         for (int i = 0; i < N; i += 8) {                                    // antepenultimate pass
             S *d2 = df + i; const S *s2 = sf + i;
             const S vr = s2[1] - s2[3], vi = s2[5] + s2[7];
@@ -7984,19 +8034,244 @@ static inline void fr_ifft(S *f, S *x, int N, int nbr_bits, const int *lut_ptr, 
     }
 }
 
-inline void do_fft_simd_f1_impl(const float* x, float* f, int N, int nbr_bits, const int* bit_rev_lut, float* buffer_ptr, void* twiddle_cache_ptr) {
-    fr_fft<float>(x, f, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal_O<float>::TwiddleCache*>(twiddle_cache_ptr));
+inline void do_fft_simd_f1_impl(const float* _Nonnull x, float* _Nonnull f, int N, int nbr_bits, const int* _Nonnull bit_rev_lut, float* _Nonnull buffer_ptr, void* _Nonnull twiddle_cache_ptr) {
+    fr_fft<float>(x, f, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal<float>::TwiddleCache*>(twiddle_cache_ptr));
 }
-inline void do_fft_simd_d1_impl(const double* x, double* f, int N, int nbr_bits, const int* bit_rev_lut, double* buffer_ptr, void* twiddle_cache_ptr) {
-    fr_fft<double>(x, f, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal_O<double>::TwiddleCache*>(twiddle_cache_ptr));
+inline void do_fft_simd_d1_impl(const double* _Nonnull x, double* _Nonnull f, int N, int nbr_bits, const int* _Nonnull bit_rev_lut, double* _Nonnull buffer_ptr, void* _Nonnull twiddle_cache_ptr) {
+    fr_fft<double>(x, f, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal<double>::TwiddleCache*>(twiddle_cache_ptr));
 }
 inline void do_ifft_simd_f1_impl(float* _Nonnull f, float* _Nonnull x, int N, int nbr_bits, const int* _Nonnull bit_rev_lut,
                                  float* _Nonnull buffer_ptr, void* _Nonnull twiddle_cache_ptr, bool do_scale) {
-    fr_ifft<float>(f, x, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal_O<float>::TwiddleCache*>(twiddle_cache_ptr), do_scale);
+    fr_ifft<float>(f, x, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal<float>::TwiddleCache*>(twiddle_cache_ptr), do_scale);
 }
 inline void do_ifft_simd_d1_impl(double* _Nonnull f, double* _Nonnull x, int N, int nbr_bits, const int* _Nonnull bit_rev_lut,
                                  double* _Nonnull buffer_ptr, void* _Nonnull twiddle_cache_ptr, bool do_scale) {
-    fr_ifft<double>(f, x, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal_O<double>::TwiddleCache*>(twiddle_cache_ptr), do_scale);
+    fr_ifft<double>(f, x, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal<double>::TwiddleCache*>(twiddle_cache_ptr), do_scale);
+}
+
+template <class S, int C, int K, size_t... I>                                   // elements reversed, lanes kept
+static inline fr_v<S, C * K> fr_erev_l(fr_v<S, C * K> v, std::index_sequence<I...>) {
+    if constexpr (K == 1) return v;
+    else return __builtin_shufflevector(v, v, (int)((K - 1 - (int)I / C) * C + (int)I % C)...);
+}
+template <class S, int C, int K, size_t... I>                                   // K twiddles, each over its element's C lanes
+static inline fr_v<S, C * K> fr_twx_l(const S *p, std::index_sequence<I...>) {
+    if constexpr (K == 1) return (fr_v<S, C>)p[0];
+    else { const fr_v<S, K> t = fr_ld<S, K>(p); return __builtin_shufflevector(t, t, (int)((int)I / C)...); }
+}
+template <class S, int C, int K>                                                // forward pairs j … j+K-1 of one block
+static inline void fr_fwd_pairs_l(int j, int nbr, const S *cp, const S *sp, const S *s1r, const S *s1i, const S *s2r, const S *s2i, S *dr, S *di) {
+    constexpr int W = C * K; using V = fr_v<S, W>; using IS = std::make_index_sequence<W>;
+    const int o = j * C;
+    const V c = fr_twx_l<S, C, K>(cp + j, IS{}), sn = fr_twx_l<S, C, K>(sp + j, IS{});
+    const V a1r = fr_ld<S, W>(s1r + o), a1i = fr_ld<S, W>(s1i + o), a2r = fr_ld<S, W>(s2r + o), a2i = fr_ld<S, W>(s2i + o);
+    V v = a2r * c - a2i * sn;
+    fr_st<S, W>(dr + o, a1r + v);
+    fr_st<S, W>(di - (j + K - 1) * C, fr_erev_l<S, C, K>(a1r - v, IS{}));             // dfi[-j]
+    v = a2r * sn + a2i * c;
+    fr_st<S, W>(di + o, v + a1i);
+    fr_st<S, W>(di + (nbr - j - (K - 1)) * C, fr_erev_l<S, C, K>(v - a1i, IS{}));    // dfi[nbr - j]
+}
+template <class S, int C, int K>                                                // inverse pairs j … j+K-1 of one block
+static inline void fr_inv_pairs_l(int j, int nbr, const S *cp, const S *sp, const S *sr, const S *si, S *d1r, S *d1i, S *d2r, S *d2i) {
+    constexpr int W = C * K; using V = fr_v<S, W>; using IS = std::make_index_sequence<W>;
+    const int o = j * C;
+    const V a = fr_ld<S, W>(sr + o), b = fr_erev_l<S, C, K>(fr_ld<S, W>(si - (j + K - 1) * C), IS{});            // sfi[-j]
+    const V e = fr_ld<S, W>(si + o), g = fr_erev_l<S, C, K>(fr_ld<S, W>(si + (nbr - j - (K - 1)) * C), IS{});     // sfi[nbr - j]
+    fr_st<S, W>(d1r + o, a + b);
+    fr_st<S, W>(d1i + o, e - g);
+    const V c = fr_twx_l<S, C, K>(cp + j, IS{}), sn = fr_twx_l<S, C, K>(sp + j, IS{}), vr = a - b, vi = e + g;
+    fr_st<S, W>(d2r + o, vr * c + vi * sn);
+    fr_st<S, W>(d2i + o, vi * c - vr * sn);
+}
+template <class S, int C, int W, int M, size_t... I>                            // (a's element M, b's element M)
+static inline fr_v<S, 2 * C> fr_pick2_l(fr_v<S, W> a, fr_v<S, W> b, std::index_sequence<I...>) {
+    return __builtin_shufflevector(a, b, (int)((int)I < C ? M * C + (int)I : W + M * C + (int)I - C)...);
+}
+template <class S, int C, size_t... I>                                          // (a's first element, b's first element)
+static inline fr_v<S, 2 * C> fr_lolo_l(fr_v<S, 2 * C> a, fr_v<S, 2 * C> b, std::index_sequence<I...>) {
+    return __builtin_shufflevector(a, b, (int)((int)I < C ? (int)I : 2 * C + (int)I - C)...);
+}
+template <class S, int C, size_t... I>                                          // (a's second element, b's second element)
+static inline fr_v<S, 2 * C> fr_hihi_l(fr_v<S, 2 * C> a, fr_v<S, 2 * C> b, std::index_sequence<I...>) {
+    return __builtin_shufflevector(a, b, (int)((int)I < C ? C + (int)I : 3 * C + (int)I - C)...);
+}
+template <class S, int H, size_t... I>                                          // a then b
+static inline fr_v<S, 2 * H> fr_cat_l(fr_v<S, H> a, fr_v<S, H> b, std::index_sequence<I...>) {
+    return __builtin_shufflevector(a, b, (int)I...);
+}
+template <class S, int C, int W, int M>                                         // base M's s[0][M] … s[7][M] → its 8-group at d
+static inline void fr_put8_l(S *d, const fr_v<S, W> *s) {
+    using P = std::make_index_sequence<2 * C>;
+    fr_st<S, 2 * C>(d,         fr_pick2_l<S, C, W, M>(s[0], s[1], P{}));
+    fr_st<S, 2 * C>(d + 2 * C, fr_pick2_l<S, C, W, M>(s[2], s[3], P{}));
+    fr_st<S, 2 * C>(d + 4 * C, fr_pick2_l<S, C, W, M>(s[4], s[5], P{}));
+    fr_st<S, 2 * C>(d + 6 * C, fr_pick2_l<S, C, W, M>(s[6], s[7], P{}));
+}
+template <class S, int C, int KB, size_t... M>                                  // every base of the step to its 8-group (at 4·lut[4·base])
+static inline void fr_scatter8_l(S *sf, const int *lut, int b, const fr_v<S, C * KB> *s, std::index_sequence<M...>) {
+    (fr_put8_l<S, C, C * KB, (int)M>(sf + 4 * lut[4 * (b + (int)M)] * C, s), ...);
+}
+template <class S, int C, int KB>                                               // s[k] = element k of the 8-groups of bases b … b+KB-1
+static inline void fr_gather8_l(const S *sf, const int *lut, int b, fr_v<S, C * KB> *s) {
+    using P = std::make_index_sequence<2 * C>;
+    const S *g0 = sf + 4 * lut[4 * b] * C, *g1 = sf + 4 * lut[4 * (b + 1)] * C;
+    if constexpr (KB == 2) {
+        for (int p = 0; p < 4; ++p) {
+            const fr_v<S, 2 * C> P0 = fr_ld<S, 2 * C>(g0 + 2 * p * C), P1 = fr_ld<S, 2 * C>(g1 + 2 * p * C);
+            s[2 * p] = fr_lolo_l<S, C>(P0, P1, P{}); s[2 * p + 1] = fr_hihi_l<S, C>(P0, P1, P{});
+        }
+    } else {                                                                    // KB == 4
+        const S *g2 = sf + 4 * lut[4 * (b + 2)] * C, *g3 = sf + 4 * lut[4 * (b + 3)] * C;
+        using P4 = std::make_index_sequence<4 * C>;
+        for (int p = 0; p < 4; ++p) {
+            const fr_v<S, 2 * C> P0 = fr_ld<S, 2 * C>(g0 + 2 * p * C), P1 = fr_ld<S, 2 * C>(g1 + 2 * p * C);
+            const fr_v<S, 2 * C> P2 = fr_ld<S, 2 * C>(g2 + 2 * p * C), P3 = fr_ld<S, 2 * C>(g3 + 2 * p * C);
+            s[2 * p]     = fr_cat_l<S, 2 * C>(fr_lolo_l<S, C>(P0, P1, P{}), fr_lolo_l<S, C>(P2, P3, P{}), P4{});
+            s[2 * p + 1] = fr_cat_l<S, 2 * C>(fr_hihi_l<S, C>(P0, P1, P{}), fr_hihi_l<S, C>(P2, P3, P{}), P4{});
+        }
+    }
+}
+template <class S, int C, int KB>                                               // fr_fwd_first3 on elements: KB bases per step
+static inline void fr_fwd_first3_l(const S *x, S *sf, int N, const int *lut) {
+    constexpr int W = C * KB; using V = fr_v<S, W>;
+    const int Q = N >> 2, E = N >> 3;
+    const S sq2 = fr_sq2_2<S>;
+    for (int b = 0; b < E; b += KB) {
+        const S *xb = x + b * C;
+        const V x0 = fr_ld<S, W>(xb),         x1 = fr_ld<S, W>(xb + 2 * Q * C),       x2 = fr_ld<S, W>(xb + Q * C),       x3 = fr_ld<S, W>(xb + 3 * Q * C);
+        const V y0 = fr_ld<S, W>(xb + E * C), y1 = fr_ld<S, W>(xb + (E + 2 * Q) * C), y2 = fr_ld<S, W>(xb + (E + Q) * C), y3 = fr_ld<S, W>(xb + (E + 3 * Q) * C);
+        const V d0 = x0 + x1 + x2 + x3, d1 = x0 - x1, d2 = x0 + x1 - x2 - x3, d3 = x2 - x3;   // passes 1 + 2, group g
+        const V d4 = y0 + y1 + y2 + y3, d5 = y0 - y1, d6 = y0 + y1 - y2 - y3, d7 = y2 - y3;   // … and g + 1
+        V s[8];
+        s[0] = d0 + d4; s[4] = d0 - d4; s[2] = d2; s[6] = d6;                                 // pass 3
+        V v = (d5 - d7) * sq2;
+        s[1] = d1 + v; s[3] = d1 - v;
+        v = (d5 + d7) * sq2;
+        s[5] = v + d3; s[7] = v - d3;
+        fr_scatter8_l<S, C, KB>(sf, lut, b, s, std::make_index_sequence<KB>{});
+    }
+}
+template <class S, int C, int KB>                                               // fr_inv_last3 on elements
+static inline void fr_inv_last3_l(const S *sf, S *x, int N, const int *lut, S mul) {
+    constexpr int W = C * KB; using V = fr_v<S, W>;
+    const int Q = N >> 2, E = N >> 3;
+    const S sq2 = fr_sq2_2<S>, c2 = 2.0;
+    for (int b = 0; b < E; b += KB) {
+        V s[8];
+        fr_gather8_l<S, C, KB>(sf, lut, b, s);
+        const V vr = s[1] - s[3], vi = s[5] + s[7];                                           // antepenultimate pass
+        const V d0 = s[0] + s[4], d1 = s[1] + s[3], d2 = s[2] * c2, d3 = s[5] - s[7];
+        const V d4 = s[0] - s[4], d5 = (vr + vi) * sq2, d6 = s[6] * c2, d7 = (vi - vr) * sq2;
+        V b_0 = d0 + d2, b_2 = d0 - d2, b_1 = d1 * c2, b_3 = d3 * c2;                         // penultimate + last, group g
+        S *xb = x + b * C;
+        fr_st<S, W>(xb,                   (b_0 + b_1) * mul); fr_st<S, W>(xb + 2 * Q * C,       (b_0 - b_1) * mul);
+        fr_st<S, W>(xb + Q * C,           (b_2 + b_3) * mul); fr_st<S, W>(xb + 3 * Q * C,       (b_2 - b_3) * mul);
+        b_0 = d4 + d6; b_2 = d4 - d6; b_1 = d5 * c2; b_3 = d7 * c2;                           // … and g + 1
+        fr_st<S, W>(xb + E * C,           (b_0 + b_1) * mul); fr_st<S, W>(xb + (E + 2 * Q) * C, (b_0 - b_1) * mul);
+        fr_st<S, W>(xb + (E + Q) * C,     (b_2 + b_3) * mul); fr_st<S, W>(xb + (E + 3 * Q) * C, (b_2 - b_3) * mul);
+    }
+}
+template <class S, int C, class TW>                                             // FFTReal<T>::do_fft for T = C lanes of S, N >= 32
+inline void fr_fft_lanes(const S *x, S *f, int N, int nbr_bits, const int *lut, S *buffer_ptr, const TW *tw) {
+    constexpr int KM = 8 / C;                                                   // elements per 8-wide vector
+    using E = fr_v<S, C>;
+    S *sf, *df;
+    if (nbr_bits & 1) { df = buffer_ptr; sf = f; } else { df = f; sf = buffer_ptr; }
+    fr_fwd_first3_l<S, C, KM>(x, sf, N, lut);                                   // passes 1 + 2 + 3 fused
+    for (int pass = 3; pass < nbr_bits; ++pass) {
+        const int nbr = 1 << pass, h = nbr >> 1, dn = nbr << 1;
+        const S *cp = tw->get_cos_ptr(pass), *sp = tw->get_sin_ptr(pass);
+        for (int i = 0; i < N; i += dn) {
+            const S *s1r = sf + i * C, *s2r = s1r + nbr * C, *s1i = s1r + h * C, *s2i = s1i + nbr * C;
+            S *dr = df + i * C, *di = dr + nbr * C;
+            const E e1 = fr_ld<S, C>(s1r), e2 = fr_ld<S, C>(s2r);              // extreme coefficients are real
+            fr_st<S, C>(dr, e1 + e2); fr_st<S, C>(di, e1 - e2);
+            fr_st<S, C>(dr + h * C, fr_ld<S, C>(s1r + h * C)); fr_st<S, C>(di + h * C, fr_ld<S, C>(s2r + h * C));
+            int j = 1;
+            for (; j + KM <= h; j += KM) fr_fwd_pairs_l<S, C, KM>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di);
+            if constexpr (KM == 4) { if (j + 2 <= h) { fr_fwd_pairs_l<S, C, 2>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di); j += 2; } }
+            for (; j < h; ++j) fr_fwd_pairs_l<S, C, 1>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di);
+        }
+        S *t = df; df = sf; sf = t;
+    }
+}
+template <class S, int C, class TW>                                             // FFTReal<T>::do_ifft for T = C lanes of S, N >= 32
+inline void fr_ifft_lanes(S *f, S *x, int N, int nbr_bits, const int *lut, S *buffer_ptr, const TW *tw, bool do_scale) {
+    constexpr int KM = 8 / C;
+    using E = fr_v<S, C>;
+    const S c2 = 2.0;
+    const S mul = do_scale ? S(1) / (S)N : S(1);
+    S *sf = f, *df, *df_temp;
+    if (!(nbr_bits & 1)) { df = buffer_ptr; df_temp = x; }                     // the last 3 passes are fused (fr_ifft's parity rule): the
+    else                 { df = x; df_temp = buffer_ptr; }                     // passes >= 3 end in the scratch buffer, never in x
+    for (int pass = nbr_bits - 1; pass >= 3; --pass) {
+        const int nbr = 1 << pass, h = nbr >> 1, dn = nbr << 1;
+        const S *cp = tw->get_cos_ptr(pass), *sp = tw->get_sin_ptr(pass);
+        for (int i = 0; i < N; i += dn) {
+            const S *sr = sf + i * C, *si = sr + nbr * C;
+            S *d1r = df + i * C, *d2r = d1r + nbr * C, *d1i = d1r + h * C, *d2i = d1i + nbr * C;
+            const E e1 = fr_ld<S, C>(sr), e2 = fr_ld<S, C>(si);                // extreme coefficients are real (si[0] = sr[nbr])
+            fr_st<S, C>(d1r, e1 + e2); fr_st<S, C>(d2r, e1 - e2);
+            fr_st<S, C>(d1r + h * C, fr_ld<S, C>(sr + h * C) * c2); fr_st<S, C>(d2r + h * C, fr_ld<S, C>(si + h * C) * c2);
+            int j = 1;
+            for (; j + KM <= h; j += KM) fr_inv_pairs_l<S, C, KM>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i);
+            if constexpr (KM == 4) { if (j + 2 <= h) { fr_inv_pairs_l<S, C, 2>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i); j += 2; } }
+            for (; j < h; ++j) fr_inv_pairs_l<S, C, 1>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i);
+        }
+        if (pass < nbr_bits - 1) { S *t = df; df = sf; sf = t; }
+        else { sf = df; df = df_temp; }
+    }
+    fr_inv_last3_l<S, C, KM>(sf, x, N, lut, mul);
+}
+
+template <class TW> inline void do_fft_simd_f2_impl(const float* _Nonnull x, float* _Nonnull f, int N, int nbr_bits,
+                       const int* _Nonnull bit_rev_lut, float* _Nonnull buffer_ptr,
+                       const TW* _Nonnull twiddle_cache) {
+    fr_fft_lanes<float, 2>(x, f, N, nbr_bits, bit_rev_lut, buffer_ptr, twiddle_cache);
+}
+template <class TW> inline void do_fft_simd_f4_impl(const float* _Nonnull x, float* _Nonnull f, int N, int nbr_bits,
+                       const int* _Nonnull bit_rev_lut, float* _Nonnull buffer_ptr,
+                       const TW* _Nonnull twiddle_cache) {
+    fr_fft_lanes<float, 4>(x, f, N, nbr_bits, bit_rev_lut, buffer_ptr, twiddle_cache);
+}
+template <class TW> inline void do_fft_simd_d2_impl(const double* _Nonnull x, double* _Nonnull f, int N, int nbr_bits,
+                       const int* _Nonnull bit_rev_lut, double* _Nonnull buffer_ptr,
+                       const TW* _Nonnull twiddle_cache) {
+    fr_fft_lanes<double, 2>(x, f, N, nbr_bits, bit_rev_lut, buffer_ptr, twiddle_cache);
+}
+template <class TW> inline void do_fft_simd_d4_impl(const double* _Nonnull x, double* _Nonnull f, int N, int nbr_bits,
+                       const int* _Nonnull bit_rev_lut, double* _Nonnull buffer_ptr,
+                       const TW* _Nonnull twiddle_cache) {
+    fr_fft_lanes<double, 4>(x, f, N, nbr_bits, bit_rev_lut, buffer_ptr, twiddle_cache);
+}
+template <class TW> inline void do_ifft_simd_f2_impl(float* _Nonnull f, float* _Nonnull x, int N,
+                        int nbr_bits, const int* _Nonnull bit_rev_lut,
+                        float* _Nonnull buffer_ptr,
+                        const TW* _Nonnull twiddle_cache,
+                        bool do_scale) {
+    fr_ifft_lanes<float, 2>(f, x, N, nbr_bits, bit_rev_lut, buffer_ptr, twiddle_cache, do_scale);
+}
+template <class TW> inline void do_ifft_simd_f4_impl(float* _Nonnull f, float* _Nonnull x, int N,
+                        int nbr_bits, const int* _Nonnull bit_rev_lut,
+                        float* _Nonnull buffer_ptr,
+                        const TW* _Nonnull twiddle_cache,
+                        bool do_scale) {
+    fr_ifft_lanes<float, 4>(f, x, N, nbr_bits, bit_rev_lut, buffer_ptr, twiddle_cache, do_scale);
+}
+template <class TW> inline void do_ifft_simd_d2_impl(double* _Nonnull f, double* _Nonnull x, int N,
+                        int nbr_bits, const int* _Nonnull bit_rev_lut,
+                        double* _Nonnull buffer_ptr,
+                        const TW* _Nonnull twiddle_cache,
+                        bool do_scale) {
+    fr_ifft_lanes<double, 2>(f, x, N, nbr_bits, bit_rev_lut, buffer_ptr, twiddle_cache, do_scale);
+}
+template <class TW> inline void do_ifft_simd_d4_impl(double* _Nonnull f, double* _Nonnull x, int N,
+                        int nbr_bits, const int* _Nonnull bit_rev_lut,
+                        double* _Nonnull buffer_ptr,
+                        const TW* _Nonnull twiddle_cache,
+                        bool do_scale) {
+    fr_ifft_lanes<double, 4>(f, x, N, nbr_bits, bit_rev_lut, buffer_ptr, twiddle_cache, do_scale);
 }
 
 } // namespace fft_simd_helpers
