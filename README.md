@@ -1,7 +1,8 @@
-<b>FFTReal 2.7   --  The most optimized and versatile SIMD vector or scalar forward/inverse FFT real/complex
-                  transform developed by the Russian-American software engineer and the inventor of MacAmp and Winamp<b>
+<b>FFTReal 2.8   --  The most optimized and versatile simd entrinsics vector or scalar forward/inverse FFT real/complex
+                     transform developed by the inventor of MacAmp and Winamp<b>
 
-<b>NEW (v2.6):</b> Added shared tables to reduce footprint in multiple use within same code tree. Added
+<b>NEW (v2.8):</b> Super optimized to match vDSP performance, and more accurate than Apple's vDSP comparing to DFT reference.
+                   Added shared tables to reduce footprint in multiple use within same code tree. Added
                    F2/D2/F4/D4 optimizations using vector F8/D8, same technique as for scalars F1/D1 before that,
                    pffft's style
 
