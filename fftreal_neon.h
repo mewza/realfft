@@ -1,18 +1,20 @@
 /*-----------------------------------------------------------------------------*\
 **   fftreal_neon.h -- the FFTReal<float> real FFT on arm64 NEON (2026-11-30)  **
+**   FFTReal v2.8 -- Real/Complex Forward and Inverse Fast Fourier Transform   **
+**   © 2021-2026 Dmitry Boldyrev. All rights reserved.                         **
 **                                                                             **
-**   User: "can you optimize FFTReal to be better than vdsp?" -> "Yes,          **
-**   integrate it". N real samples = N/2 complex (z[n] = x[2n] + i x[2n+1]),  **
-**   radix-4 then radix-8 Stockham passes (no bit reversal), split re/im,     **
-**   4-wide NEON; the input deinterleave is fused into the first pass and     **
-**   the output interleave into the last inverse pass. Output = FFTReal's     **
-**   packed layout, unscaled both ways (do_fft = DFT, do_ifft = N x):         **
-**   f[0..N/2] = Re X_k, f[N/2 + k] = -Im X_k (k = 1..N/2-1).                 **
+**   User: "can you optimize FFTReal to be better than vdsp?" -> "Yes,         **
+**   integrate it". N real samples = N/2 complex (z[n] = x[2n] + i x[2n+1]),   **
+**   radix-4 then radix-8 Stockham passes (no bit reversal), split re/im,      **
+**   4-wide NEON; the input deinterleave is fused into the first pass and      **
+**   the output interleave into the last inverse pass. Output = FFTReal's      **
+**   packed layout, unscaled both ways (do_fft = DFT, do_ifft = N x):          **
+**   f[0..N/2] = Re X_k, f[N/2 + k] = -Im X_k (k = 1..N/2-1).                  **
 **                                                                             **
 **   Measured (M-series, fwd + inv): 2.0-2.3x the old FFTReal NEON path, vDSP  **
 **   x1.04 at N 2048, x0.93 at 4096, x0.77 at 8192; error vs a double DFT      **
 **   -137..-139 dB (old FFTReal -136.6..-138.6, vDSP -134.4..-138.8).          **
-**   Fused radix-16 passes spill the 32 NEON registers (slower: not used).    **
+**   Fused radix-16 passes spill the 32 NEON registers (slower: not used).     **
 \*-----------------------------------------------------------------------------*/
 #pragma once
 #include <arm_neon.h>
