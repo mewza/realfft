@@ -1,5 +1,6 @@
-<img width="929" height="376" alt="image" src="https://github.com/user-attachments/assets/d027026f-48c0-4821-a566-7edfdb405f99" /><b>FFTReal 2.8   --  The most optimized and versatile simd entrinsics vector or scalar forward/inverse FFT real/complex
-                     transform developed by the inventor of MacAmp and Winamp<b>
+<b>FFTReal 2.8   --  The most optimized and versatile simd entrinsics vector or scalar 
+                     forward/inverse FFT real/complex transform developed by the inventor 
+                     of MacAmp and Winamp<b>
 
 <img width="929" height="376" alt="image" src="https://github.com/user-attachments/assets/fa80ad05-ae55-4db1-8151-17efdea90225" />
 
