@@ -4,6 +4,8 @@
 
 <img width="929" height="376" alt="image" src="https://github.com/user-attachments/assets/fa80ad05-ae55-4db1-8151-17efdea90225" />
 
+<img width="849" height="282" alt="image" src="https://github.com/user-attachments/assets/c5590891-884c-4d63-8f17-e1174a521f28" />
+
 <b>NEW (v2.8):</b> Super optimized to match vDSP performance, and more accurate than Apple's vDSP comparing to DFT reference.
                    Added shared tables to reduce footprint in multiple use within same code tree. Added
                    F2/D2/F4/D4 optimizations using vector F8/D8, same technique as for scalars F1/D1 before that,
