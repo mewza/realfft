@@ -4,6 +4,8 @@
 
 <img width="929" height="376" alt="image" src="https://github.com/user-attachments/assets/fa80ad05-ae55-4db1-8151-17efdea90225" />
 
+<img width="1280" height="276" alt="image" src="https://github.com/user-attachments/assets/176be783-1690-4003-a5f6-2cecdb0ce218" />
+
 <img width="849" height="282" alt="image" src="https://github.com/user-attachments/assets/c5590891-884c-4d63-8f17-e1174a521f28" />
 
 <b>NEW (v2.8):</b> Super optimized to match vDSP performance, and more accurate than Apple's vDSP comparing to DFT reference.
