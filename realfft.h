@@ -1,5 +1,5 @@
 /*-----------------------------------------------------------------------------*\
-**   FFTReal v2.7 -- Real/Complex Forward and Inverse Fast Fourier Transform   **
+**   FFTReal v2.8 -- Real/Complex Forward and Inverse Fast Fourier Transform   **
 **   © 2021-2026 Dmitry Boldyrev. All rights reserved.                       **
 **                                                                             **
 **   fftreal.h - Main include header                                           **
@@ -61,7 +61,8 @@
 // Android, which otherwise fell through to the (much slower) scalar path. <simd/simd.h> is shimmed
 // (wasm/shim/simd/simd.h) and <arm_neon.h> is native on the NDK.
 
-#if ((!TARGET_OS_MACCATALYST && TARGET_CPU_ARM64 && defined(__ARM_NEON)) \
+// Mac Catalyst included (user 2026-11-30: "go ahead enable neon for FFT in catalyst"); TARGET_CPU_ARM64 keeps an x86_64 slice scalar.
+#if ((TARGET_CPU_ARM64 && defined(__ARM_NEON)) \
  || (defined(__ANDROID__) && defined(__aarch64__) && defined(__ARM_NEON))) \
  && !defined(FFT_FORCE_SCALAR)   /* FFT_FORCE_SCALAR: harness-only A/B knob (never defined in builds) */
 #include <simd/simd.h>
@@ -72,6 +73,16 @@
 
 #pragma message("FFTReal: compiling with NEON optimizations")
 #endif // arm64 + NEON (Apple or Android)
+
+// ⭐ FFTReal<float> real FFT on NEON = fftreal_neon.h (2026-11-30, user: "can you optimize FFTReal to be better than vdsp?" ->
+// "Yes, integrate it"): N/2-point complex radix-4/8 Stockham + real post, 2.0-2.3x the f1 path below, same packed layout and scaling.
+// N >= 64 powers of two; other sizes / types / builds keep the original code. FFTREAL_NO_NEON_R8 = off (A/B).
+#if defined(FFT_USE_NEON) && !defined(FFTREAL_NO_NEON_R8)
+#define FFTREAL_R8 1
+#include "fftreal_neon.h"
+#else
+#define FFTREAL_R8 0
+#endif
 
 namespace fft_simd_helpers {
 
@@ -157,6 +168,9 @@ protected:
     int _nbr_bits = 0;
     int _N2 = 0;
     int _N = 0;
+#if FFTREAL_R8
+    std::unique_ptr<fftreal_neon::RealFFT> _r8;       // FFTReal<float>, N >= 64: the NEON radix-4/8 kernel (fftreal_neon.h)
+#endif
     
 public:
     FFTReal(int n) : _N(n), _N2(n/2), _nbr_bits(floorlog2(n))
@@ -164,6 +178,9 @@ public:
         buffer_ptr = alignedAlloc<T>((n + 1) * 2);
         yy = alignedAlloc<T>((n + 1) * 2);
         xx = alignedAlloc<T>(n);
+#if FFTREAL_R8
+        if constexpr (std::is_same_v<T, float>) { if (fftreal_neon::RealFFT::supports(n)) _r8.reset(new fftreal_neon::RealFFT(n)); }
+#endif
         
 #if FFTREAL_SHARED_TABLES
         _trigo_lut = sharedTable<TrigoLookup>(_nbr_bits, _nbr_bits);     // one table set per size for the app's lifetime (see sharedTable)
@@ -315,6 +332,9 @@ public:
 
     // Forward real FFT
     void do_fft(const T *_Nonnull x, T *_Nonnull f) {
+#if FFTREAL_R8
+        if constexpr (std::is_same_v<T, float>) { if (_r8) { _r8->forward(x, f); return; } }
+#endif
 #if FFTREAL_F1_SIMD
         if constexpr (std::is_same_v<T, float>) {
             if (_nbr_bits > 2) {
@@ -508,6 +528,15 @@ public:
     
     // Inverse Real FFT
     void do_ifft(T *_Nonnull f, T *_Nonnull x, bool do_scale = false) {
+#if FFTREAL_R8
+        if constexpr (std::is_same_v<T, float>) {
+            if (_r8) {
+                _r8->inverse(f, x);
+                if (do_scale) { const float mul = 1.0f / (float)_N; for (int i = 0; i < _N; i++) x[i] *= mul; }
+                return;
+            }
+        }
+#endif
         T1 c, s;
         const T1 c2 = 2.0;
         
@@ -515,9 +544,15 @@ public:
         if (do_scale) mul *= 1./(T1)_N;
 #if FFTREAL_F1_SIMD
         if constexpr (std::is_same_v<T, float>) {
-            if (_nbr_bits > 2) { fft_simd_helpers::do_ifft_simd_f1_impl(f, x, _N, _nbr_bits, _bit_rev_lut->get_ptr(), buffer_ptr, _twiddle_cache.get(), do_scale); return; }
+            if (_nbr_bits > 2) {
+                fft_simd_helpers::do_ifft_simd_f1_impl(f, x, _N, _nbr_bits, _bit_rev_lut->get_ptr(), buffer_ptr, _twiddle_cache.get(), do_scale);
+                return;
+            }
         } else if constexpr (std::is_same_v<T, double>) {
-            if (_nbr_bits > 2) { fft_simd_helpers::do_ifft_simd_d1_impl(f, x, _N, _nbr_bits, _bit_rev_lut->get_ptr(), buffer_ptr, _twiddle_cache.get(), do_scale); return; }
+            if (_nbr_bits > 2) {
+                fft_simd_helpers::do_ifft_simd_d1_impl(f, x, _N, _nbr_bits, _bit_rev_lut->get_ptr(), buffer_ptr, _twiddle_cache.get(), do_scale);
+                return;
+            }
         }
 #endif
 #if FFTREAL_LANES_SIMD
@@ -525,11 +560,19 @@ public:
             if (_nbr_bits >= fft_simd_helpers::fr_lanes_min_bits<T, T1>) {
                 constexpr int L = (int)(sizeof(T) / sizeof(T1));
                 T1 *fs = (T1 *)f, *xs = (T1 *)x, *bs = (T1 *)buffer_ptr;
-                const int *lut = _bit_rev_lut->get_ptr(); const auto *tw = _twiddle_cache.get();
-                if constexpr (std::is_same_v<T1, float>) { if constexpr (L == 2) fft_simd_helpers::do_ifft_simd_f2_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale);
-                                                           else              fft_simd_helpers::do_ifft_simd_f4_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale); }
-                else                                     { if constexpr (L == 2) fft_simd_helpers::do_ifft_simd_d2_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale);
-                                                           else              fft_simd_helpers::do_ifft_simd_d4_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale); }
+                const int *lut = _bit_rev_lut->get_ptr();
+                const auto *tw = _twiddle_cache.get();
+                if constexpr (std::is_same_v<T1, float>) {
+                    if constexpr (L == 2)
+                        fft_simd_helpers::do_ifft_simd_f2_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale);
+                    else
+                        fft_simd_helpers::do_ifft_simd_f4_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale);
+                } else {
+                    if constexpr (L == 2)
+                        fft_simd_helpers::do_ifft_simd_d2_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale);
+                    else
+                        fft_simd_helpers::do_ifft_simd_d4_impl(fs, xs, _N, _nbr_bits, lut, bs, tw, do_scale);
+                }
                 return;
             }
         }
@@ -699,6 +742,9 @@ public:
     _trigo_lut(std::move(other._trigo_lut)),
     _bit_rev_lut(std::move(other._bit_rev_lut)),
     _twiddle_cache(std::move(other._twiddle_cache))
+#if FFTREAL_R8
+    , _r8(std::move(other._r8))
+#endif
     {
         other.buffer_ptr = nullptr;
         other.yy = nullptr;
@@ -721,6 +767,9 @@ public:
             _trigo_lut = std::move(other._trigo_lut);
             _bit_rev_lut = std::move(other._bit_rev_lut);
             _twiddle_cache = std::move(other._twiddle_cache);
+#if FFTREAL_R8
+            _r8 = std::move(other._r8);
+#endif
             
             other.buffer_ptr = nullptr;
             other.yy = nullptr;
@@ -962,7 +1011,7 @@ protected:
         }
     }
     
-    void do_fft_simd_f1_accel(const float*__restrict x, float*__restrict f) {
+    void do_fft_simd_f1_accel(const float *_Nonnull __restrict x, float *_Nonnull __restrict f) {
         T1 c, s;
         
         if (_nbr_bits > 2) {
@@ -7811,159 +7860,320 @@ protected:
 namespace fft_simd_helpers {
 
 template <class S, int W> using fr_v = S __attribute__((ext_vector_type(W)));
-template <class S, int W> static inline fr_v<S, W> fr_ld(const S *p) { fr_v<S, W> v; __builtin_memcpy(&v, p, sizeof v); return v; }
-template <class S, int W> static inline void fr_st(S *p, fr_v<S, W> v) { __builtin_memcpy(p, &v, sizeof v); }
-template <class S, int W> static inline fr_v<S, W> fr_rev(fr_v<S, W> v) {
-    if constexpr (W == 8) return __builtin_shufflevector(v, v, 7, 6, 5, 4, 3, 2, 1, 0);
-    else if constexpr (W == 4) return __builtin_shufflevector(v, v, 3, 2, 1, 0);
-    else return __builtin_shufflevector(v, v, 1, 0);
+
+template <class S, int W>
+static inline fr_v<S, W> fr_ld(const S *_Nonnull p) {
+    fr_v<S, W> v;
+    __builtin_memcpy(&v, p, sizeof v);
+    return v;
 }
-template <class S, int W>                                                   // forward pairs j … j+W-1 of one block
-static inline void fr_fwd_pairs(int j, int nbr, const S *cp, const S *sp, const S *s1r, const S *s1i, const S *s2r, const S *s2i, S *dr, S *di) {
+
+template <class S, int W>
+static inline void fr_st(S *_Nonnull p, fr_v<S, W> v) {
+    __builtin_memcpy(p, &v, sizeof v);
+}
+
+template <class S, int W>
+static inline fr_v<S, W> fr_rev(fr_v<S, W> v) {
+    if constexpr (W == 8)
+        return __builtin_shufflevector(v, v, 7, 6, 5, 4, 3, 2, 1, 0);
+    else if constexpr (W == 4)
+        return __builtin_shufflevector(v, v, 3, 2, 1, 0);
+    else
+        return __builtin_shufflevector(v, v, 1, 0);
+}
+
+// forward pairs j … j+W-1 of one block
+template <class S, int W>
+static inline void fr_fwd_pairs(int j, int nbr, const S *_Nonnull cp, const S *_Nonnull sp,
+                                const S *_Nonnull s1r, const S *_Nonnull s1i, const S *_Nonnull s2r, const S *_Nonnull s2i,
+                                S *_Nonnull dr, S *_Nonnull di) {
     using V = fr_v<S, W>;
-    const V c = fr_ld<S, W>(cp + j), sn = fr_ld<S, W>(sp + j);
-    const V a1r = fr_ld<S, W>(s1r + j), a1i = fr_ld<S, W>(s1i + j), a2r = fr_ld<S, W>(s2r + j), a2i = fr_ld<S, W>(s2i + j);
+    const V c = fr_ld<S, W>(cp + j);
+    const V sn = fr_ld<S, W>(sp + j);
+    const V a1r = fr_ld<S, W>(s1r + j);
+    const V a1i = fr_ld<S, W>(s1i + j);
+    const V a2r = fr_ld<S, W>(s2r + j);
+    const V a2i = fr_ld<S, W>(s2i + j);
     V v = a2r * c - a2i * sn;
     fr_st<S, W>(dr + j, a1r + v);
-    fr_st<S, W>(di - j - (W - 1), fr_rev<S, W>(a1r - v));                  // dfi[-j]
+    fr_st<S, W>(di - j - (W - 1), fr_rev<S, W>(a1r - v));          // dfi[-j]
     v = a2r * sn + a2i * c;
     fr_st<S, W>(di + j, v + a1i);
-    fr_st<S, W>(di + nbr - j - (W - 1), fr_rev<S, W>(v - a1i));            // dfi[nbr - j]
+    fr_st<S, W>(di + nbr - j - (W - 1), fr_rev<S, W>(v - a1i));    // dfi[nbr - j]
 }
-template <class S, int W>                                                   // inverse pairs j … j+W-1 of one block
-static inline void fr_inv_pairs(int j, int nbr, const S *cp, const S *sp, const S *sr, const S *si, S *d1r, S *d1i, S *d2r, S *d2i) {
+
+// inverse pairs j … j+W-1 of one block
+template <class S, int W>
+static inline void fr_inv_pairs(int j, int nbr, const S *_Nonnull cp, const S *_Nonnull sp,
+                                const S *_Nonnull sr, const S *_Nonnull si,
+                                S *_Nonnull d1r, S *_Nonnull d1i, S *_Nonnull d2r, S *_Nonnull d2i) {
     using V = fr_v<S, W>;
-    const V a = fr_ld<S, W>(sr + j), b = fr_rev<S, W>(fr_ld<S, W>(si - j - (W - 1)));             // sfi[-j]
-    const V e = fr_ld<S, W>(si + j), g = fr_rev<S, W>(fr_ld<S, W>(si + nbr - j - (W - 1)));       // sfi[nbr - j]
+    const V a = fr_ld<S, W>(sr + j);
+    const V b = fr_rev<S, W>(fr_ld<S, W>(si - j - (W - 1)));          // sfi[-j]
+    const V e = fr_ld<S, W>(si + j);
+    const V g = fr_rev<S, W>(fr_ld<S, W>(si + nbr - j - (W - 1)));    // sfi[nbr - j]
     fr_st<S, W>(d1r + j, a + b);
     fr_st<S, W>(d1i + j, e - g);
-    const V c = fr_ld<S, W>(cp + j), sn = fr_ld<S, W>(sp + j), vr = a - b, vi = e + g;
+    const V c = fr_ld<S, W>(cp + j);
+    const V sn = fr_ld<S, W>(sp + j);
+    const V vr = a - b;
+    const V vi = e + g;
     fr_st<S, W>(d2r + j, vr * c + vi * sn);
     fr_st<S, W>(d2i + j, vi * c - vr * sn);
 }
-template <class S, int W> static inline fr_v<S, 4> fr_lanes4(fr_v<S, W> v, int h) {   // lanes h … h+3 (h = 0 or 4)
-    if constexpr (W == 4) return v; else return h ? __builtin_shufflevector(v, v, 4, 5, 6, 7) : __builtin_shufflevector(v, v, 0, 1, 2, 3);
+
+// lanes h … h+3 (h = 0 or 4)
+template <class S, int W>
+static inline fr_v<S, 4> fr_lanes4(fr_v<S, W> v, int h) {
+    if constexpr (W == 4)
+        return v;
+    else
+        return h ? __builtin_shufflevector(v, v, 4, 5, 6, 7) : __builtin_shufflevector(v, v, 0, 1, 2, 3);
 }
-template <class S, int W> static inline void fr_set4(fr_v<S, W> &v, int h, fr_v<S, 4> a) {   // lanes h … h+3 = a
-    if constexpr (W == 4) v = a;
-    else { fr_v<S, 4> lo = __builtin_shufflevector(v, v, 0, 1, 2, 3), hi = __builtin_shufflevector(v, v, 4, 5, 6, 7);
-           if (h) hi = a; else lo = a; v = __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7); }
+
+// lanes h … h+3 = a
+template <class S, int W>
+static inline void fr_set4(fr_v<S, W> &v, int h, fr_v<S, 4> a) {
+    if constexpr (W == 4) {
+        v = a;
+    } else {
+        fr_v<S, 4> lo = __builtin_shufflevector(v, v, 0, 1, 2, 3);
+        fr_v<S, 4> hi = __builtin_shufflevector(v, v, 4, 5, 6, 7);
+        if (h)
+            hi = a;
+        else
+            lo = a;
+        v = __builtin_shufflevector(lo, hi, 0, 1, 2, 3, 4, 5, 6, 7);
+    }
 }
-template <class S> static inline void fr_tr4(fr_v<S, 4> a, fr_v<S, 4> b, fr_v<S, 4> c, fr_v<S, 4> d,
-                                            fr_v<S, 4> &r0, fr_v<S, 4> &r1, fr_v<S, 4> &r2, fr_v<S, 4> &r3) {   // rows → columns
-    const fr_v<S, 4> t0 = __builtin_shufflevector(a, b, 0, 4, 1, 5), t1 = __builtin_shufflevector(a, b, 2, 6, 3, 7);
-    const fr_v<S, 4> t2 = __builtin_shufflevector(c, d, 0, 4, 1, 5), t3 = __builtin_shufflevector(c, d, 2, 6, 3, 7);
-    r0 = __builtin_shufflevector(t0, t2, 0, 1, 4, 5); r1 = __builtin_shufflevector(t0, t2, 2, 3, 6, 7);
-    r2 = __builtin_shufflevector(t1, t3, 0, 1, 4, 5); r3 = __builtin_shufflevector(t1, t3, 2, 3, 6, 7);
+
+// rows → columns
+template <class S>
+static inline void fr_tr4(fr_v<S, 4> a, fr_v<S, 4> b, fr_v<S, 4> c, fr_v<S, 4> d,
+                          fr_v<S, 4> &r0, fr_v<S, 4> &r1, fr_v<S, 4> &r2, fr_v<S, 4> &r3) {
+    const fr_v<S, 4> t0 = __builtin_shufflevector(a, b, 0, 4, 1, 5);
+    const fr_v<S, 4> t1 = __builtin_shufflevector(a, b, 2, 6, 3, 7);
+    const fr_v<S, 4> t2 = __builtin_shufflevector(c, d, 0, 4, 1, 5);
+    const fr_v<S, 4> t3 = __builtin_shufflevector(c, d, 2, 6, 3, 7);
+    r0 = __builtin_shufflevector(t0, t2, 0, 1, 4, 5);
+    r1 = __builtin_shufflevector(t0, t2, 2, 3, 6, 7);
+    r2 = __builtin_shufflevector(t1, t3, 0, 1, 4, 5);
+    r3 = __builtin_shufflevector(t1, t3, 2, 3, 6, 7);
 }
-template <class S, int W>                                                   // W = 4 or 8 bases per step
-static inline void fr_fwd_first3(const S *x, S *sf, int N, const int *lut) {
+
+// passes 1 + 2 + 3 fused, W = 4 or 8 bases per step
+template <class S, int W>
+static inline void fr_fwd_first3(const S *_Nonnull x, S *_Nonnull sf, int N, const int *_Nonnull lut) {
     using V = fr_v<S, W>;
-    const int Q = N >> 2, E = N >> 3;
+    const int Q = N >> 2;
+    const int E = N >> 3;
     const S sq2 = fr_sq2_2<S>;
     for (int b = 0; b < E; b += W) {
-        const V x0 = fr_ld<S, W>(x + b),     x1 = fr_ld<S, W>(x + b + 2 * Q),     x2 = fr_ld<S, W>(x + b + Q),     x3 = fr_ld<S, W>(x + b + 3 * Q);
-        const V y0 = fr_ld<S, W>(x + b + E), y1 = fr_ld<S, W>(x + b + E + 2 * Q), y2 = fr_ld<S, W>(x + b + E + Q), y3 = fr_ld<S, W>(x + b + E + 3 * Q);
-        const V d0 = x0 + x1 + x2 + x3, d1 = x0 - x1, d2 = x0 + x1 - x2 - x3, d3 = x2 - x3;   // passes 1 + 2, group g
-        const V d4 = y0 + y1 + y2 + y3, d5 = y0 - y1, d6 = y0 + y1 - y2 - y3, d7 = y2 - y3;   // … and g + 1
-        const V s0 = d0 + d4, s4 = d0 - d4, s2 = d2, s6 = d6;                                // pass 3
+        const V x0 = fr_ld<S, W>(x + b);
+        const V x1 = fr_ld<S, W>(x + b + 2 * Q);
+        const V x2 = fr_ld<S, W>(x + b + Q);
+        const V x3 = fr_ld<S, W>(x + b + 3 * Q);
+        const V y0 = fr_ld<S, W>(x + b + E);
+        const V y1 = fr_ld<S, W>(x + b + E + 2 * Q);
+        const V y2 = fr_ld<S, W>(x + b + E + Q);
+        const V y3 = fr_ld<S, W>(x + b + E + 3 * Q);
+        // passes 1 + 2: group g, then g + 1
+        const V d0 = x0 + x1 + x2 + x3;
+        const V d1 = x0 - x1;
+        const V d2 = x0 + x1 - x2 - x3;
+        const V d3 = x2 - x3;
+        const V d4 = y0 + y1 + y2 + y3;
+        const V d5 = y0 - y1;
+        const V d6 = y0 + y1 - y2 - y3;
+        const V d7 = y2 - y3;
+        // pass 3
+        const V s0 = d0 + d4;
+        const V s4 = d0 - d4;
+        const V s2 = d2;
+        const V s6 = d6;
         V v = (d5 - d7) * sq2;
-        const V s1 = d1 + v, s3 = d1 - v;
+        const V s1 = d1 + v;
+        const V s3 = d1 - v;
         v = (d5 + d7) * sq2;
-        const V s5 = v + d3, s7 = v - d3;
-        for (int h = 0; h < W; h += 4) {                                     // 4 lanes per 4×4 transpose
+        const V s5 = v + d3;
+        const V s7 = v - d3;
+        for (int h = 0; h < W; h += 4) {
             fr_v<S, 4> r0, r1, r2, r3, q0, q1, q2, q3;
             fr_tr4<S>(fr_lanes4<S, W>(s0, h), fr_lanes4<S, W>(s1, h), fr_lanes4<S, W>(s2, h), fr_lanes4<S, W>(s3, h), r0, r1, r2, r3);
             fr_tr4<S>(fr_lanes4<S, W>(s4, h), fr_lanes4<S, W>(s5, h), fr_lanes4<S, W>(s6, h), fr_lanes4<S, W>(s7, h), q0, q1, q2, q3);
             const int bb = b + h;
-            S *p0 = sf + 4 * lut[4 * bb], *p1 = sf + 4 * lut[4 * (bb + 1)], *p2 = sf + 4 * lut[4 * (bb + 2)], *p3 = sf + 4 * lut[4 * (bb + 3)];
-            fr_st<S, 4>(p0, r0); fr_st<S, 4>(p0 + 4, q0);
-            fr_st<S, 4>(p1, r1); fr_st<S, 4>(p1 + 4, q1);
-            fr_st<S, 4>(p2, r2); fr_st<S, 4>(p2 + 4, q2);
-            fr_st<S, 4>(p3, r3); fr_st<S, 4>(p3 + 4, q3);
+            S *p0 = sf + 4 * lut[4 * bb];
+            S *p1 = sf + 4 * lut[4 * (bb + 1)];
+            S *p2 = sf + 4 * lut[4 * (bb + 2)];
+            S *p3 = sf + 4 * lut[4 * (bb + 3)];
+            fr_st<S, 4>(p0, r0);
+            fr_st<S, 4>(p0 + 4, q0);
+            fr_st<S, 4>(p1, r1);
+            fr_st<S, 4>(p1 + 4, q1);
+            fr_st<S, 4>(p2, r2);
+            fr_st<S, 4>(p2 + 4, q2);
+            fr_st<S, 4>(p3, r3);
+            fr_st<S, 4>(p3 + 4, q3);
         }
     }
 }
-// The inverse's mirror: the antepenultimate + the last two passes with the bit-reversed scatter, fused — each lane's 8-group loads (two
-// float4 at 4·g) and transposes, the butterflies run in lanes, and every output store is contiguous (x[base + …] over 4 consecutive bases).
+
+// antepenultimate + last two passes with the bit-reversed scatter, fused
 template <class S, int W>
-static inline void fr_inv_last3(const S *sf, S *x, int N, const int *lut, S mul) {
+static inline void fr_inv_last3(const S *_Nonnull sf, S *_Nonnull x, int N, const int *_Nonnull lut, S mul) {
     using V = fr_v<S, W>;
-    const int Q = N >> 2, E = N >> 3;
-    const S sq2 = fr_sq2_2<S>, c2 = 2.0;
+    const int Q = N >> 2;
+    const int E = N >> 3;
+    const S sq2 = fr_sq2_2<S>;
+    const S c2 = 2.0;
     for (int b = 0; b < E; b += W) {
         V s0, s1, s2, s3, s4, s5, s6, s7;
-        for (int h = 0; h < W; h += 4) {                                     // 4 lanes per 4×4 transpose
+        for (int h = 0; h < W; h += 4) {
             const int bb = b + h;
-            const S *p0 = sf + 4 * lut[4 * bb], *p1 = sf + 4 * lut[4 * (bb + 1)], *p2 = sf + 4 * lut[4 * (bb + 2)], *p3 = sf + 4 * lut[4 * (bb + 3)];
+            const S *p0 = sf + 4 * lut[4 * bb];
+            const S *p1 = sf + 4 * lut[4 * (bb + 1)];
+            const S *p2 = sf + 4 * lut[4 * (bb + 2)];
+            const S *p3 = sf + 4 * lut[4 * (bb + 3)];
             fr_v<S, 4> a0, a1, a2, a3, a4, a5, a6, a7;
             fr_tr4<S>(fr_ld<S, 4>(p0), fr_ld<S, 4>(p1), fr_ld<S, 4>(p2), fr_ld<S, 4>(p3), a0, a1, a2, a3);
             fr_tr4<S>(fr_ld<S, 4>(p0 + 4), fr_ld<S, 4>(p1 + 4), fr_ld<S, 4>(p2 + 4), fr_ld<S, 4>(p3 + 4), a4, a5, a6, a7);
-            fr_set4<S, W>(s0, h, a0); fr_set4<S, W>(s1, h, a1); fr_set4<S, W>(s2, h, a2); fr_set4<S, W>(s3, h, a3);
-            fr_set4<S, W>(s4, h, a4); fr_set4<S, W>(s5, h, a5); fr_set4<S, W>(s6, h, a6); fr_set4<S, W>(s7, h, a7);
+            fr_set4<S, W>(s0, h, a0);
+            fr_set4<S, W>(s1, h, a1);
+            fr_set4<S, W>(s2, h, a2);
+            fr_set4<S, W>(s3, h, a3);
+            fr_set4<S, W>(s4, h, a4);
+            fr_set4<S, W>(s5, h, a5);
+            fr_set4<S, W>(s6, h, a6);
+            fr_set4<S, W>(s7, h, a7);
         }
-        const V vr = s1 - s3, vi = s5 + s7;                                                   // antepenultimate pass
-        const V d0 = s0 + s4, d1 = s1 + s3, d2 = s2 * c2, d3 = s5 - s7;
-        const V d4 = s0 - s4, d5 = (vr + vi) * sq2, d6 = s6 * c2, d7 = (vi - vr) * sq2;
-        V b_0 = d0 + d2, b_2 = d0 - d2, b_1 = d1 * c2, b_3 = d3 * c2;                         // penultimate + last, group g
-        fr_st<S, W>(x + b,         (b_0 + b_1) * mul); fr_st<S, W>(x + b + 2 * Q,     (b_0 - b_1) * mul);
-        fr_st<S, W>(x + b + Q,     (b_2 + b_3) * mul); fr_st<S, W>(x + b + 3 * Q,     (b_2 - b_3) * mul);
-        b_0 = d4 + d6; b_2 = d4 - d6; b_1 = d5 * c2; b_3 = d7 * c2;                           // … and g + 1
-        fr_st<S, W>(x + b + E,     (b_0 + b_1) * mul); fr_st<S, W>(x + b + E + 2 * Q, (b_0 - b_1) * mul);
-        fr_st<S, W>(x + b + E + Q, (b_2 + b_3) * mul); fr_st<S, W>(x + b + E + 3 * Q, (b_2 - b_3) * mul);
+        // antepenultimate pass
+        const V vr = s1 - s3;
+        const V vi = s5 + s7;
+        const V d0 = s0 + s4;
+        const V d1 = s1 + s3;
+        const V d2 = s2 * c2;
+        const V d3 = s5 - s7;
+        const V d4 = s0 - s4;
+        const V d5 = (vr + vi) * sq2;
+        const V d6 = s6 * c2;
+        const V d7 = (vi - vr) * sq2;
+        // penultimate + last: group g, then g + 1
+        V b_0 = d0 + d2;
+        V b_2 = d0 - d2;
+        V b_1 = d1 * c2;
+        V b_3 = d3 * c2;
+        fr_st<S, W>(x + b, (b_0 + b_1) * mul);
+        fr_st<S, W>(x + b + 2 * Q, (b_0 - b_1) * mul);
+        fr_st<S, W>(x + b + Q, (b_2 + b_3) * mul);
+        fr_st<S, W>(x + b + 3 * Q, (b_2 - b_3) * mul);
+        b_0 = d4 + d6;
+        b_2 = d4 - d6;
+        b_1 = d5 * c2;
+        b_3 = d7 * c2;
+        fr_st<S, W>(x + b + E, (b_0 + b_1) * mul);
+        fr_st<S, W>(x + b + E + 2 * Q, (b_0 - b_1) * mul);
+        fr_st<S, W>(x + b + E + Q, (b_2 + b_3) * mul);
+        fr_st<S, W>(x + b + E + 3 * Q, (b_2 - b_3) * mul);
     }
 }
 
 template <class S>
-static inline void fr_fft(const S *x, S *f, int N, int nbr_bits, const int *lut, S *buffer_ptr, const typename FFTReal<S>::TwiddleCache *tw) {
+static inline void fr_fft(const S *_Nonnull x, S *_Nonnull f, int N, int nbr_bits, const int *_Nonnull lut, S *_Nonnull buffer_ptr,
+                          const typename FFTReal<S>::TwiddleCache *_Nonnull tw) {
     if (nbr_bits > 2) {
-        S *sf, *df;
-        if (nbr_bits & 1) { df = buffer_ptr; sf = f; } else { df = f; sf = buffer_ptr; }
-        if (N >= 64) fr_fwd_first3<S, 8>(x, sf, N, lut);                    // passes 1 + 2 + 3 fused: 8 bases per step (float8)…
-        else if (N == 32) fr_fwd_first3<S, 4>(x, sf, N, lut);               // … 4 at N = 32 (float4)
-        else {
-            for (int i = 0; i < N; i += 4) {                                // passes 1 + 2 at once (bit-reversed gather)
-                const S x0 = x[lut[i]], x1 = x[lut[i + 1]], x2 = x[lut[i + 2]], x3 = x[lut[i + 3]];
+        S *sf;
+        S *df;
+        if (nbr_bits & 1) {
+            df = buffer_ptr;
+            sf = f;
+        } else {
+            df = f;
+            sf = buffer_ptr;
+        }
+        if (N >= 64) {
+            fr_fwd_first3<S, 8>(x, sf, N, lut);
+        } else if (N == 32) {
+            fr_fwd_first3<S, 4>(x, sf, N, lut);
+        } else {
+            // passes 1 + 2 (bit-reversed gather)
+            for (int i = 0; i < N; i += 4) {
+                const S x0 = x[lut[i]];
+                const S x1 = x[lut[i + 1]];
+                const S x2 = x[lut[i + 2]];
+                const S x3 = x[lut[i + 3]];
                 S *d2 = df + i;
                 d2[0] = x0 + x1 + x2 + x3;
                 d2[1] = x0 - x1;
                 d2[2] = x0 + x1 - x2 - x3;
                 d2[3] = x2 - x3;
             }
+            // pass 3
             const S sq2 = fr_sq2_2<S>;
-            for (int i = 0; i < N; i += 8) {                                // pass 3
-                S *s2 = sf + i; const S *d2 = df + i;
-                s2[0] = d2[0] + d2[4]; s2[4] = d2[0] - d2[4]; s2[2] = d2[2]; s2[6] = d2[6];
-                S v = (d2[5] - d2[7]) * sq2; s2[1] = d2[1] + v; s2[3] = d2[1] - v;
-                v = (d2[5] + d2[7]) * sq2; s2[5] = v + d2[3]; s2[7] = v - d2[3];
+            for (int i = 0; i < N; i += 8) {
+                S *s2 = sf + i;
+                const S *d2 = df + i;
+                s2[0] = d2[0] + d2[4];
+                s2[4] = d2[0] - d2[4];
+                s2[2] = d2[2];
+                s2[6] = d2[6];
+                S v = (d2[5] - d2[7]) * sq2;
+                s2[1] = d2[1] + v;
+                s2[3] = d2[1] - v;
+                v = (d2[5] + d2[7]) * sq2;
+                s2[5] = v + d2[3];
+                s2[7] = v - d2[3];
             }
         }
         for (int pass = 3; pass < nbr_bits; ++pass) {
-            const int nbr = 1 << pass, h = nbr >> 1, dn = nbr << 1;
-            const S *cp = tw->get_cos_ptr(pass), *sp = tw->get_sin_ptr(pass);
+            const int nbr = 1 << pass;
+            const int h = nbr >> 1;
+            const int dn = nbr << 1;
+            const S *cp = tw->get_cos_ptr(pass);
+            const S *sp = tw->get_sin_ptr(pass);
             for (int i = 0; i < N; i += dn) {
-                const S *s1r = sf + i, *s2r = s1r + nbr, *s1i = s1r + h, *s2i = s1i + nbr;
-                S *dr = df + i, *di = dr + nbr;
-                dr[0] = s1r[0] + s2r[0]; di[0] = s1r[0] - s2r[0];           // extreme coefficients are real
-                dr[h] = s1r[h]; di[h] = s2r[h];
+                const S *s1r = sf + i;
+                const S *s2r = s1r + nbr;
+                const S *s1i = s1r + h;
+                const S *s2i = s1i + nbr;
+                S *dr = df + i;
+                S *di = dr + nbr;
+                // extreme coefficients are real
+                dr[0] = s1r[0] + s2r[0];
+                di[0] = s1r[0] - s2r[0];
+                dr[h] = s1r[h];
+                di[h] = s2r[h];
                 int j = 1;
-                for (; j + 8 <= h; j += 8) fr_fwd_pairs<S, 8>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di);
-                if (j + 4 <= h) { fr_fwd_pairs<S, 4>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di); j += 4; }
-                if (j + 2 <= h) { fr_fwd_pairs<S, 2>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di); j += 2; }
+                for (; j + 8 <= h; j += 8)
+                    fr_fwd_pairs<S, 8>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di);
+                if (j + 4 <= h) {
+                    fr_fwd_pairs<S, 4>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di);
+                    j += 4;
+                }
+                if (j + 2 <= h) {
+                    fr_fwd_pairs<S, 2>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di);
+                    j += 2;
+                }
                 for (; j < h; ++j) {
-                    const S c = cp[j], sn = sp[j];
+                    const S c = cp[j];
+                    const S sn = sp[j];
                     S v = s2r[j] * c - s2i[j] * sn;
-                    dr[j] = s1r[j] + v; di[-j] = s1r[j] - v;
+                    dr[j] = s1r[j] + v;
+                    di[-j] = s1r[j] - v;
                     v = s2r[j] * sn + s2i[j] * c;
-                    di[j] = v + s1i[j]; di[nbr - j] = v - s1i[j];
+                    di[j] = v + s1i[j];
+                    di[nbr - j] = v - s1i[j];
                 }
             }
-            S *t = df; df = sf; sf = t;
+            S *t = df;
+            df = sf;
+            sf = t;
         }
     } else if (nbr_bits == 2) {
         f[1] = x[0] - x[2];
         f[3] = x[1] - x[3];
-        const S b_0 = x[0] + x[2], b_2 = x[1] + x[3];
+        const S b_0 = x[0] + x[2];
+        const S b_2 = x[1] + x[3];
         f[0] = b_0 + b_2;
         f[2] = b_0 - b_2;
     } else if (nbr_bits == 1) {
@@ -7973,55 +8183,121 @@ static inline void fr_fft(const S *x, S *f, int N, int nbr_bits, const int *lut,
         f[0] = x[0];
     }
 }
+
 template <class S>
-static inline void fr_ifft(S *f, S *x, int N, int nbr_bits, const int *lut_ptr, S *buffer_ptr, const typename FFTReal<S>::TwiddleCache *tw, bool do_scale) {
+static inline void fr_ifft(S *_Nonnull f, S *_Nonnull x, int N, int nbr_bits, const int *_Nonnull lut_ptr, S *_Nonnull buffer_ptr,
+                           const typename FFTReal<S>::TwiddleCache *_Nonnull tw, bool do_scale) {
     const S c2 = 2.0;
     const S mul = do_scale ? S(1) / (S)N : S(1);
     if (nbr_bits > 2) {
-        S *sf = f, *df, *df_temp;
-        const bool fused = N >= 32;                                         // the last 3 passes fused below: no antepenultimate write, so the
-        if ((nbr_bits & 1) != fused) { df = buffer_ptr; df_temp = x; }      // parity flips — the passes >= 3 then end in the scratch buffer,
-        else                         { df = x; df_temp = buffer_ptr; }      // never in x (the fused scatter writes x)
+        S *sf = f;
+        S *df;
+        S *df_temp;
+        // the last 3 passes fused: the passes >= 3 must end in the scratch buffer, never in x
+        const bool fused = N >= 32;
+        if ((nbr_bits & 1) != fused) {
+            df = buffer_ptr;
+            df_temp = x;
+        } else {
+            df = x;
+            df_temp = buffer_ptr;
+        }
         for (int pass = nbr_bits - 1; pass >= 3; --pass) {
-            const int nbr = 1 << pass, h = nbr >> 1, dn = nbr << 1;
-            const S *cp = tw->get_cos_ptr(pass), *sp = tw->get_sin_ptr(pass);
+            const int nbr = 1 << pass;
+            const int h = nbr >> 1;
+            const int dn = nbr << 1;
+            const S *cp = tw->get_cos_ptr(pass);
+            const S *sp = tw->get_sin_ptr(pass);
             for (int i = 0; i < N; i += dn) {
-                const S *sr = sf + i, *si = sr + nbr;
-                S *d1r = df + i, *d2r = d1r + nbr, *d1i = d1r + h, *d2i = d1i + nbr;
-                d1r[0] = sr[0] + sr[nbr]; d2r[0] = sr[0] - sr[nbr];         // extreme coefficients are real
-                d1r[h] = sr[h] * c2; d2r[h] = si[h] * c2;
+                const S *sr = sf + i;
+                const S *si = sr + nbr;
+                S *d1r = df + i;
+                S *d2r = d1r + nbr;
+                S *d1i = d1r + h;
+                S *d2i = d1i + nbr;
+                // extreme coefficients are real
+                d1r[0] = sr[0] + sr[nbr];
+                d2r[0] = sr[0] - sr[nbr];
+                d1r[h] = sr[h] * c2;
+                d2r[h] = si[h] * c2;
                 int j = 1;
-                for (; j + 8 <= h; j += 8) fr_inv_pairs<S, 8>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i);
-                if (j + 4 <= h) { fr_inv_pairs<S, 4>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i); j += 4; }
-                if (j + 2 <= h) { fr_inv_pairs<S, 2>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i); j += 2; }
+                for (; j + 8 <= h; j += 8)
+                    fr_inv_pairs<S, 8>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i);
+                if (j + 4 <= h) {
+                    fr_inv_pairs<S, 4>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i);
+                    j += 4;
+                }
+                if (j + 2 <= h) {
+                    fr_inv_pairs<S, 2>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i);
+                    j += 2;
+                }
                 for (; j < h; ++j) {
                     d1r[j] = sr[j] + si[-j];
                     d1i[j] = si[j] - si[nbr - j];
-                    const S c = cp[j], sn = sp[j], vr = sr[j] - si[-j], vi = si[j] + si[nbr - j];
+                    const S c = cp[j];
+                    const S sn = sp[j];
+                    const S vr = sr[j] - si[-j];
+                    const S vi = si[j] + si[nbr - j];
                     d2r[j] = vr * c + vi * sn;
                     d2i[j] = vi * c - vr * sn;
                 }
             }
-            if (pass < nbr_bits - 1) { S *t = df; df = sf; sf = t; }
-            else { sf = df; df = df_temp; }
+            if (pass < nbr_bits - 1) {
+                S *t = df;
+                df = sf;
+                sf = t;
+            } else {
+                sf = df;
+                df = df_temp;
+            }
         }
-        if (fused) { if (N >= 64) fr_inv_last3<S, 8>(sf, x, N, lut_ptr, mul); else fr_inv_last3<S, 4>(sf, x, N, lut_ptr, mul); return; }
+        if (fused) {
+            if (N >= 64)
+                fr_inv_last3<S, 8>(sf, x, N, lut_ptr, mul);
+            else
+                fr_inv_last3<S, 4>(sf, x, N, lut_ptr, mul);
+            return;
+        }
+        // antepenultimate pass
         const S sq2 = fr_sq2_2<S>;
-        for (int i = 0; i < N; i += 8) {                                    // antepenultimate pass
-            S *d2 = df + i; const S *s2 = sf + i;
-            const S vr = s2[1] - s2[3], vi = s2[5] + s2[7];
-            d2[0] = s2[0] + s2[4]; d2[1] = s2[1] + s2[3]; d2[2] = s2[2] * c2; d2[3] = s2[5] - s2[7];
-            d2[4] = s2[0] - s2[4]; d2[5] = (vr + vi) * sq2; d2[6] = s2[6] * c2; d2[7] = (vi - vr) * sq2;
+        for (int i = 0; i < N; i += 8) {
+            S *d2 = df + i;
+            const S *s2 = sf + i;
+            const S vr = s2[1] - s2[3];
+            const S vi = s2[5] + s2[7];
+            d2[0] = s2[0] + s2[4];
+            d2[1] = s2[1] + s2[3];
+            d2[2] = s2[2] * c2;
+            d2[3] = s2[5] - s2[7];
+            d2[4] = s2[0] - s2[4];
+            d2[5] = (vr + vi) * sq2;
+            d2[6] = s2[6] * c2;
+            d2[7] = (vi - vr) * sq2;
         }
-        for (int i = 0; i < N; i += 8) {                                    // penultimate + last pass at once (bit-reversed scatter), once
-            const int *lut = lut_ptr + i; const S *s2 = df + i;
-            S b_0 = s2[0] + s2[2], b_2 = s2[0] - s2[2], b_1 = s2[1] * c2, b_3 = s2[3] * c2;
-            x[lut[0]] = (b_0 + b_1) * mul; x[lut[1]] = (b_0 - b_1) * mul; x[lut[2]] = (b_2 + b_3) * mul; x[lut[3]] = (b_2 - b_3) * mul;
-            b_0 = s2[4] + s2[6]; b_2 = s2[4] - s2[6]; b_1 = s2[5] * c2; b_3 = s2[7] * c2;
-            x[lut[4]] = (b_0 + b_1) * mul; x[lut[5]] = (b_0 - b_1) * mul; x[lut[6]] = (b_2 + b_3) * mul; x[lut[7]] = (b_2 - b_3) * mul;
+        // penultimate + last pass (bit-reversed scatter)
+        for (int i = 0; i < N; i += 8) {
+            const int *lut = lut_ptr + i;
+            const S *s2 = df + i;
+            S b_0 = s2[0] + s2[2];
+            S b_2 = s2[0] - s2[2];
+            S b_1 = s2[1] * c2;
+            S b_3 = s2[3] * c2;
+            x[lut[0]] = (b_0 + b_1) * mul;
+            x[lut[1]] = (b_0 - b_1) * mul;
+            x[lut[2]] = (b_2 + b_3) * mul;
+            x[lut[3]] = (b_2 - b_3) * mul;
+            b_0 = s2[4] + s2[6];
+            b_2 = s2[4] - s2[6];
+            b_1 = s2[5] * c2;
+            b_3 = s2[7] * c2;
+            x[lut[4]] = (b_0 + b_1) * mul;
+            x[lut[5]] = (b_0 - b_1) * mul;
+            x[lut[6]] = (b_2 + b_3) * mul;
+            x[lut[7]] = (b_2 - b_3) * mul;
         }
     } else if (nbr_bits == 2) {
-        const S b_0 = f[0] + f[2], b_2 = f[0] - f[2];
+        const S b_0 = f[0] + f[2];
+        const S b_2 = f[0] - f[2];
         x[0] = (b_0 + f[1] * c2) * mul;
         x[2] = (b_0 - f[1] * c2) * mul;
         x[1] = (b_2 + f[3] * c2) * mul;
@@ -8034,37 +8310,67 @@ static inline void fr_ifft(S *f, S *x, int N, int nbr_bits, const int *lut_ptr, 
     }
 }
 
-inline void do_fft_simd_f1_impl(const float* _Nonnull x, float* _Nonnull f, int N, int nbr_bits, const int* _Nonnull bit_rev_lut, float* _Nonnull buffer_ptr, void* _Nonnull twiddle_cache_ptr) {
+inline void do_fft_simd_f1_impl(const float* _Nonnull x, float* _Nonnull f, int N, int nbr_bits,
+                                const int* _Nonnull bit_rev_lut, float* _Nonnull buffer_ptr,
+                                void* _Nonnull twiddle_cache_ptr) {
     fr_fft<float>(x, f, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal<float>::TwiddleCache*>(twiddle_cache_ptr));
 }
-inline void do_fft_simd_d1_impl(const double* _Nonnull x, double* _Nonnull f, int N, int nbr_bits, const int* _Nonnull bit_rev_lut, double* _Nonnull buffer_ptr, void* _Nonnull twiddle_cache_ptr) {
+
+inline void do_fft_simd_d1_impl(const double* _Nonnull x, double* _Nonnull f, int N, int nbr_bits,
+                                const int* _Nonnull bit_rev_lut, double* _Nonnull buffer_ptr,
+                                void* _Nonnull twiddle_cache_ptr) {
     fr_fft<double>(x, f, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal<double>::TwiddleCache*>(twiddle_cache_ptr));
 }
-inline void do_ifft_simd_f1_impl(float* _Nonnull f, float* _Nonnull x, int N, int nbr_bits, const int* _Nonnull bit_rev_lut,
-                                 float* _Nonnull buffer_ptr, void* _Nonnull twiddle_cache_ptr, bool do_scale) {
+
+inline void do_ifft_simd_f1_impl(float* _Nonnull f, float* _Nonnull x, int N, int nbr_bits,
+                                 const int* _Nonnull bit_rev_lut, float* _Nonnull buffer_ptr,
+                                 void* _Nonnull twiddle_cache_ptr, bool do_scale) {
     fr_ifft<float>(f, x, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal<float>::TwiddleCache*>(twiddle_cache_ptr), do_scale);
 }
-inline void do_ifft_simd_d1_impl(double* _Nonnull f, double* _Nonnull x, int N, int nbr_bits, const int* _Nonnull bit_rev_lut,
-                                 double* _Nonnull buffer_ptr, void* _Nonnull twiddle_cache_ptr, bool do_scale) {
+
+inline void do_ifft_simd_d1_impl(double* _Nonnull f, double* _Nonnull x, int N, int nbr_bits,
+                                 const int* _Nonnull bit_rev_lut, double* _Nonnull buffer_ptr,
+                                 void* _Nonnull twiddle_cache_ptr, bool do_scale) {
     fr_ifft<double>(f, x, N, nbr_bits, bit_rev_lut, buffer_ptr, static_cast<const FFTReal<double>::TwiddleCache*>(twiddle_cache_ptr), do_scale);
 }
 
-template <class S, int C, int K, size_t... I>                                   // elements reversed, lanes kept
+// ── F2 / F4 / D2 / D4: element e of a C-lane T = scalars e·C … e·C + C − 1, 8 / C elements per 8-wide vector
+
+// elements reversed, lanes kept
+template <class S, int C, int K, size_t... I>
 static inline fr_v<S, C * K> fr_erev_l(fr_v<S, C * K> v, std::index_sequence<I...>) {
-    if constexpr (K == 1) return v;
-    else return __builtin_shufflevector(v, v, (int)((K - 1 - (int)I / C) * C + (int)I % C)...);
+    if constexpr (K == 1)
+        return v;
+    else
+        return __builtin_shufflevector(v, v, (int)((K - 1 - (int)I / C) * C + (int)I % C)...);
 }
-template <class S, int C, int K, size_t... I>                                   // K twiddles, each over its element's C lanes
-static inline fr_v<S, C * K> fr_twx_l(const S *p, std::index_sequence<I...>) {
-    if constexpr (K == 1) return (fr_v<S, C>)p[0];
-    else { const fr_v<S, K> t = fr_ld<S, K>(p); return __builtin_shufflevector(t, t, (int)((int)I / C)...); }
+
+// K twiddles, each over its element's C lanes
+template <class S, int C, int K, size_t... I>
+static inline fr_v<S, C * K> fr_twx_l(const S *_Nonnull p, std::index_sequence<I...>) {
+    if constexpr (K == 1) {
+        return (fr_v<S, C>)p[0];
+    } else {
+        const fr_v<S, K> t = fr_ld<S, K>(p);
+        return __builtin_shufflevector(t, t, (int)((int)I / C)...);
+    }
 }
-template <class S, int C, int K>                                                // forward pairs j … j+K-1 of one block
-static inline void fr_fwd_pairs_l(int j, int nbr, const S *cp, const S *sp, const S *s1r, const S *s1i, const S *s2r, const S *s2i, S *dr, S *di) {
-    constexpr int W = C * K; using V = fr_v<S, W>; using IS = std::make_index_sequence<W>;
+
+// forward pairs j … j+K-1 of one block
+template <class S, int C, int K>
+static inline void fr_fwd_pairs_l(int j, int nbr, const S *_Nonnull cp, const S *_Nonnull sp,
+                                  const S *_Nonnull s1r, const S *_Nonnull s1i, const S *_Nonnull s2r, const S *_Nonnull s2i,
+                                  S *_Nonnull dr, S *_Nonnull di) {
+    constexpr int W = C * K;
+    using V = fr_v<S, W>;
+    using IS = std::make_index_sequence<W>;
     const int o = j * C;
-    const V c = fr_twx_l<S, C, K>(cp + j, IS{}), sn = fr_twx_l<S, C, K>(sp + j, IS{});
-    const V a1r = fr_ld<S, W>(s1r + o), a1i = fr_ld<S, W>(s1i + o), a2r = fr_ld<S, W>(s2r + o), a2i = fr_ld<S, W>(s2i + o);
+    const V c = fr_twx_l<S, C, K>(cp + j, IS{});
+    const V sn = fr_twx_l<S, C, K>(sp + j, IS{});
+    const V a1r = fr_ld<S, W>(s1r + o);
+    const V a1i = fr_ld<S, W>(s1i + o);
+    const V a2r = fr_ld<S, W>(s2r + o);
+    const V a2i = fr_ld<S, W>(s2i + o);
     V v = a2r * c - a2i * sn;
     fr_st<S, W>(dr + o, a1r + v);
     fr_st<S, W>(di - (j + K - 1) * C, fr_erev_l<S, C, K>(a1r - v, IS{}));             // dfi[-j]
@@ -8072,155 +8378,298 @@ static inline void fr_fwd_pairs_l(int j, int nbr, const S *cp, const S *sp, cons
     fr_st<S, W>(di + o, v + a1i);
     fr_st<S, W>(di + (nbr - j - (K - 1)) * C, fr_erev_l<S, C, K>(v - a1i, IS{}));    // dfi[nbr - j]
 }
-template <class S, int C, int K>                                                // inverse pairs j … j+K-1 of one block
-static inline void fr_inv_pairs_l(int j, int nbr, const S *cp, const S *sp, const S *sr, const S *si, S *d1r, S *d1i, S *d2r, S *d2i) {
-    constexpr int W = C * K; using V = fr_v<S, W>; using IS = std::make_index_sequence<W>;
+
+// inverse pairs j … j+K-1 of one block
+template <class S, int C, int K>
+static inline void fr_inv_pairs_l(int j, int nbr, const S *_Nonnull cp, const S *_Nonnull sp,
+                                  const S *_Nonnull sr, const S *_Nonnull si,
+                                  S *_Nonnull d1r, S *_Nonnull d1i, S *_Nonnull d2r, S *_Nonnull d2i) {
+    constexpr int W = C * K;
+    using V = fr_v<S, W>;
+    using IS = std::make_index_sequence<W>;
     const int o = j * C;
-    const V a = fr_ld<S, W>(sr + o), b = fr_erev_l<S, C, K>(fr_ld<S, W>(si - (j + K - 1) * C), IS{});            // sfi[-j]
-    const V e = fr_ld<S, W>(si + o), g = fr_erev_l<S, C, K>(fr_ld<S, W>(si + (nbr - j - (K - 1)) * C), IS{});     // sfi[nbr - j]
+    const V a = fr_ld<S, W>(sr + o);
+    const V b = fr_erev_l<S, C, K>(fr_ld<S, W>(si - (j + K - 1) * C), IS{});           // sfi[-j]
+    const V e = fr_ld<S, W>(si + o);
+    const V g = fr_erev_l<S, C, K>(fr_ld<S, W>(si + (nbr - j - (K - 1)) * C), IS{});    // sfi[nbr - j]
     fr_st<S, W>(d1r + o, a + b);
     fr_st<S, W>(d1i + o, e - g);
-    const V c = fr_twx_l<S, C, K>(cp + j, IS{}), sn = fr_twx_l<S, C, K>(sp + j, IS{}), vr = a - b, vi = e + g;
+    const V c = fr_twx_l<S, C, K>(cp + j, IS{});
+    const V sn = fr_twx_l<S, C, K>(sp + j, IS{});
+    const V vr = a - b;
+    const V vi = e + g;
     fr_st<S, W>(d2r + o, vr * c + vi * sn);
     fr_st<S, W>(d2i + o, vi * c - vr * sn);
 }
-template <class S, int C, int W, int M, size_t... I>                            // (a's element M, b's element M)
+
+// (a's element M, b's element M)
+template <class S, int C, int W, int M, size_t... I>
 static inline fr_v<S, 2 * C> fr_pick2_l(fr_v<S, W> a, fr_v<S, W> b, std::index_sequence<I...>) {
     return __builtin_shufflevector(a, b, (int)((int)I < C ? M * C + (int)I : W + M * C + (int)I - C)...);
 }
-template <class S, int C, size_t... I>                                          // (a's first element, b's first element)
+
+// (a's first element, b's first element)
+template <class S, int C, size_t... I>
 static inline fr_v<S, 2 * C> fr_lolo_l(fr_v<S, 2 * C> a, fr_v<S, 2 * C> b, std::index_sequence<I...>) {
     return __builtin_shufflevector(a, b, (int)((int)I < C ? (int)I : 2 * C + (int)I - C)...);
 }
-template <class S, int C, size_t... I>                                          // (a's second element, b's second element)
+
+// (a's second element, b's second element)
+template <class S, int C, size_t... I>
 static inline fr_v<S, 2 * C> fr_hihi_l(fr_v<S, 2 * C> a, fr_v<S, 2 * C> b, std::index_sequence<I...>) {
     return __builtin_shufflevector(a, b, (int)((int)I < C ? C + (int)I : 3 * C + (int)I - C)...);
 }
-template <class S, int H, size_t... I>                                          // a then b
+
+// a then b
+template <class S, int H, size_t... I>
 static inline fr_v<S, 2 * H> fr_cat_l(fr_v<S, H> a, fr_v<S, H> b, std::index_sequence<I...>) {
     return __builtin_shufflevector(a, b, (int)I...);
 }
-template <class S, int C, int W, int M>                                         // base M's s[0][M] … s[7][M] → its 8-group at d
-static inline void fr_put8_l(S *d, const fr_v<S, W> *s) {
+
+// base M's s[0][M] … s[7][M] → its 8-group at d
+template <class S, int C, int W, int M>
+static inline void fr_put8_l(S *_Nonnull d, const fr_v<S, W> *_Nonnull s) {
     using P = std::make_index_sequence<2 * C>;
-    fr_st<S, 2 * C>(d,         fr_pick2_l<S, C, W, M>(s[0], s[1], P{}));
+    fr_st<S, 2 * C>(d, fr_pick2_l<S, C, W, M>(s[0], s[1], P{}));
     fr_st<S, 2 * C>(d + 2 * C, fr_pick2_l<S, C, W, M>(s[2], s[3], P{}));
     fr_st<S, 2 * C>(d + 4 * C, fr_pick2_l<S, C, W, M>(s[4], s[5], P{}));
     fr_st<S, 2 * C>(d + 6 * C, fr_pick2_l<S, C, W, M>(s[6], s[7], P{}));
 }
-template <class S, int C, int KB, size_t... M>                                  // every base of the step to its 8-group (at 4·lut[4·base])
-static inline void fr_scatter8_l(S *sf, const int *lut, int b, const fr_v<S, C * KB> *s, std::index_sequence<M...>) {
+
+// every base of the step to its 8-group (at 4·lut[4·base])
+template <class S, int C, int KB, size_t... M>
+static inline void fr_scatter8_l(S *_Nonnull sf, const int *_Nonnull lut, int b, const fr_v<S, C * KB> *_Nonnull s, std::index_sequence<M...>) {
     (fr_put8_l<S, C, C * KB, (int)M>(sf + 4 * lut[4 * (b + (int)M)] * C, s), ...);
 }
-template <class S, int C, int KB>                                               // s[k] = element k of the 8-groups of bases b … b+KB-1
-static inline void fr_gather8_l(const S *sf, const int *lut, int b, fr_v<S, C * KB> *s) {
+
+// s[k] = element k of the 8-groups of bases b … b+KB-1
+template <class S, int C, int KB>
+static inline void fr_gather8_l(const S *_Nonnull sf, const int *_Nonnull lut, int b, fr_v<S, C * KB> *_Nonnull s) {
     using P = std::make_index_sequence<2 * C>;
-    const S *g0 = sf + 4 * lut[4 * b] * C, *g1 = sf + 4 * lut[4 * (b + 1)] * C;
+    const S *g0 = sf + 4 * lut[4 * b] * C;
+    const S *g1 = sf + 4 * lut[4 * (b + 1)] * C;
     if constexpr (KB == 2) {
         for (int p = 0; p < 4; ++p) {
-            const fr_v<S, 2 * C> P0 = fr_ld<S, 2 * C>(g0 + 2 * p * C), P1 = fr_ld<S, 2 * C>(g1 + 2 * p * C);
-            s[2 * p] = fr_lolo_l<S, C>(P0, P1, P{}); s[2 * p + 1] = fr_hihi_l<S, C>(P0, P1, P{});
+            const fr_v<S, 2 * C> P0 = fr_ld<S, 2 * C>(g0 + 2 * p * C);
+            const fr_v<S, 2 * C> P1 = fr_ld<S, 2 * C>(g1 + 2 * p * C);
+            s[2 * p] = fr_lolo_l<S, C>(P0, P1, P{});
+            s[2 * p + 1] = fr_hihi_l<S, C>(P0, P1, P{});
         }
-    } else {                                                                    // KB == 4
-        const S *g2 = sf + 4 * lut[4 * (b + 2)] * C, *g3 = sf + 4 * lut[4 * (b + 3)] * C;
+    } else {
+        const S *g2 = sf + 4 * lut[4 * (b + 2)] * C;
+        const S *g3 = sf + 4 * lut[4 * (b + 3)] * C;
         using P4 = std::make_index_sequence<4 * C>;
         for (int p = 0; p < 4; ++p) {
-            const fr_v<S, 2 * C> P0 = fr_ld<S, 2 * C>(g0 + 2 * p * C), P1 = fr_ld<S, 2 * C>(g1 + 2 * p * C);
-            const fr_v<S, 2 * C> P2 = fr_ld<S, 2 * C>(g2 + 2 * p * C), P3 = fr_ld<S, 2 * C>(g3 + 2 * p * C);
-            s[2 * p]     = fr_cat_l<S, 2 * C>(fr_lolo_l<S, C>(P0, P1, P{}), fr_lolo_l<S, C>(P2, P3, P{}), P4{});
+            const fr_v<S, 2 * C> P0 = fr_ld<S, 2 * C>(g0 + 2 * p * C);
+            const fr_v<S, 2 * C> P1 = fr_ld<S, 2 * C>(g1 + 2 * p * C);
+            const fr_v<S, 2 * C> P2 = fr_ld<S, 2 * C>(g2 + 2 * p * C);
+            const fr_v<S, 2 * C> P3 = fr_ld<S, 2 * C>(g3 + 2 * p * C);
+            s[2 * p] = fr_cat_l<S, 2 * C>(fr_lolo_l<S, C>(P0, P1, P{}), fr_lolo_l<S, C>(P2, P3, P{}), P4{});
             s[2 * p + 1] = fr_cat_l<S, 2 * C>(fr_hihi_l<S, C>(P0, P1, P{}), fr_hihi_l<S, C>(P2, P3, P{}), P4{});
         }
     }
 }
-template <class S, int C, int KB>                                               // fr_fwd_first3 on elements: KB bases per step
-static inline void fr_fwd_first3_l(const S *x, S *sf, int N, const int *lut) {
-    constexpr int W = C * KB; using V = fr_v<S, W>;
-    const int Q = N >> 2, E = N >> 3;
+
+// fr_fwd_first3 on elements: KB bases per step
+template <class S, int C, int KB>
+static inline void fr_fwd_first3_l(const S *_Nonnull x, S *_Nonnull sf, int N, const int *_Nonnull lut) {
+    constexpr int W = C * KB;
+    using V = fr_v<S, W>;
+    const int Q = N >> 2;
+    const int E = N >> 3;
     const S sq2 = fr_sq2_2<S>;
     for (int b = 0; b < E; b += KB) {
         const S *xb = x + b * C;
-        const V x0 = fr_ld<S, W>(xb),         x1 = fr_ld<S, W>(xb + 2 * Q * C),       x2 = fr_ld<S, W>(xb + Q * C),       x3 = fr_ld<S, W>(xb + 3 * Q * C);
-        const V y0 = fr_ld<S, W>(xb + E * C), y1 = fr_ld<S, W>(xb + (E + 2 * Q) * C), y2 = fr_ld<S, W>(xb + (E + Q) * C), y3 = fr_ld<S, W>(xb + (E + 3 * Q) * C);
-        const V d0 = x0 + x1 + x2 + x3, d1 = x0 - x1, d2 = x0 + x1 - x2 - x3, d3 = x2 - x3;   // passes 1 + 2, group g
-        const V d4 = y0 + y1 + y2 + y3, d5 = y0 - y1, d6 = y0 + y1 - y2 - y3, d7 = y2 - y3;   // … and g + 1
+        const V x0 = fr_ld<S, W>(xb);
+        const V x1 = fr_ld<S, W>(xb + 2 * Q * C);
+        const V x2 = fr_ld<S, W>(xb + Q * C);
+        const V x3 = fr_ld<S, W>(xb + 3 * Q * C);
+        const V y0 = fr_ld<S, W>(xb + E * C);
+        const V y1 = fr_ld<S, W>(xb + (E + 2 * Q) * C);
+        const V y2 = fr_ld<S, W>(xb + (E + Q) * C);
+        const V y3 = fr_ld<S, W>(xb + (E + 3 * Q) * C);
+        // passes 1 + 2: group g, then g + 1
+        const V d0 = x0 + x1 + x2 + x3;
+        const V d1 = x0 - x1;
+        const V d2 = x0 + x1 - x2 - x3;
+        const V d3 = x2 - x3;
+        const V d4 = y0 + y1 + y2 + y3;
+        const V d5 = y0 - y1;
+        const V d6 = y0 + y1 - y2 - y3;
+        const V d7 = y2 - y3;
+        // pass 3
         V s[8];
-        s[0] = d0 + d4; s[4] = d0 - d4; s[2] = d2; s[6] = d6;                                 // pass 3
+        s[0] = d0 + d4;
+        s[4] = d0 - d4;
+        s[2] = d2;
+        s[6] = d6;
         V v = (d5 - d7) * sq2;
-        s[1] = d1 + v; s[3] = d1 - v;
+        s[1] = d1 + v;
+        s[3] = d1 - v;
         v = (d5 + d7) * sq2;
-        s[5] = v + d3; s[7] = v - d3;
+        s[5] = v + d3;
+        s[7] = v - d3;
         fr_scatter8_l<S, C, KB>(sf, lut, b, s, std::make_index_sequence<KB>{});
     }
 }
-template <class S, int C, int KB>                                               // fr_inv_last3 on elements
-static inline void fr_inv_last3_l(const S *sf, S *x, int N, const int *lut, S mul) {
-    constexpr int W = C * KB; using V = fr_v<S, W>;
-    const int Q = N >> 2, E = N >> 3;
-    const S sq2 = fr_sq2_2<S>, c2 = 2.0;
+
+// fr_inv_last3 on elements
+template <class S, int C, int KB>
+static inline void fr_inv_last3_l(const S *_Nonnull sf, S *_Nonnull x, int N, const int *_Nonnull lut, S mul) {
+    constexpr int W = C * KB;
+    using V = fr_v<S, W>;
+    const int Q = N >> 2;
+    const int E = N >> 3;
+    const S sq2 = fr_sq2_2<S>;
+    const S c2 = 2.0;
     for (int b = 0; b < E; b += KB) {
         V s[8];
         fr_gather8_l<S, C, KB>(sf, lut, b, s);
-        const V vr = s[1] - s[3], vi = s[5] + s[7];                                           // antepenultimate pass
-        const V d0 = s[0] + s[4], d1 = s[1] + s[3], d2 = s[2] * c2, d3 = s[5] - s[7];
-        const V d4 = s[0] - s[4], d5 = (vr + vi) * sq2, d6 = s[6] * c2, d7 = (vi - vr) * sq2;
-        V b_0 = d0 + d2, b_2 = d0 - d2, b_1 = d1 * c2, b_3 = d3 * c2;                         // penultimate + last, group g
+        // antepenultimate pass
+        const V vr = s[1] - s[3];
+        const V vi = s[5] + s[7];
+        const V d0 = s[0] + s[4];
+        const V d1 = s[1] + s[3];
+        const V d2 = s[2] * c2;
+        const V d3 = s[5] - s[7];
+        const V d4 = s[0] - s[4];
+        const V d5 = (vr + vi) * sq2;
+        const V d6 = s[6] * c2;
+        const V d7 = (vi - vr) * sq2;
+        // penultimate + last: group g, then g + 1
+        V b_0 = d0 + d2;
+        V b_2 = d0 - d2;
+        V b_1 = d1 * c2;
+        V b_3 = d3 * c2;
         S *xb = x + b * C;
-        fr_st<S, W>(xb,                   (b_0 + b_1) * mul); fr_st<S, W>(xb + 2 * Q * C,       (b_0 - b_1) * mul);
-        fr_st<S, W>(xb + Q * C,           (b_2 + b_3) * mul); fr_st<S, W>(xb + 3 * Q * C,       (b_2 - b_3) * mul);
-        b_0 = d4 + d6; b_2 = d4 - d6; b_1 = d5 * c2; b_3 = d7 * c2;                           // … and g + 1
-        fr_st<S, W>(xb + E * C,           (b_0 + b_1) * mul); fr_st<S, W>(xb + (E + 2 * Q) * C, (b_0 - b_1) * mul);
-        fr_st<S, W>(xb + (E + Q) * C,     (b_2 + b_3) * mul); fr_st<S, W>(xb + (E + 3 * Q) * C, (b_2 - b_3) * mul);
+        fr_st<S, W>(xb, (b_0 + b_1) * mul);
+        fr_st<S, W>(xb + 2 * Q * C, (b_0 - b_1) * mul);
+        fr_st<S, W>(xb + Q * C, (b_2 + b_3) * mul);
+        fr_st<S, W>(xb + 3 * Q * C, (b_2 - b_3) * mul);
+        b_0 = d4 + d6;
+        b_2 = d4 - d6;
+        b_1 = d5 * c2;
+        b_3 = d7 * c2;
+        fr_st<S, W>(xb + E * C, (b_0 + b_1) * mul);
+        fr_st<S, W>(xb + (E + 2 * Q) * C, (b_0 - b_1) * mul);
+        fr_st<S, W>(xb + (E + Q) * C, (b_2 + b_3) * mul);
+        fr_st<S, W>(xb + (E + 3 * Q) * C, (b_2 - b_3) * mul);
     }
 }
-template <class S, int C, class TW>                                             // FFTReal<T>::do_fft for T = C lanes of S, N >= 32
-inline void fr_fft_lanes(const S *x, S *f, int N, int nbr_bits, const int *lut, S *buffer_ptr, const TW *tw) {
-    constexpr int KM = 8 / C;                                                   // elements per 8-wide vector
+
+// FFTReal<T>::do_fft for T = C lanes of S, N >= 32
+template <class S, int C, class TW>
+inline void fr_fft_lanes(const S *_Nonnull x, S *_Nonnull f, int N, int nbr_bits, const int *_Nonnull lut, S *_Nonnull buffer_ptr,
+                         const TW *_Nonnull tw) {
+    constexpr int KM = 8 / C;
     using E = fr_v<S, C>;
-    S *sf, *df;
-    if (nbr_bits & 1) { df = buffer_ptr; sf = f; } else { df = f; sf = buffer_ptr; }
-    fr_fwd_first3_l<S, C, KM>(x, sf, N, lut);                                   // passes 1 + 2 + 3 fused
+    S *sf;
+    S *df;
+    if (nbr_bits & 1) {
+        df = buffer_ptr;
+        sf = f;
+    } else {
+        df = f;
+        sf = buffer_ptr;
+    }
+    fr_fwd_first3_l<S, C, KM>(x, sf, N, lut);
     for (int pass = 3; pass < nbr_bits; ++pass) {
-        const int nbr = 1 << pass, h = nbr >> 1, dn = nbr << 1;
-        const S *cp = tw->get_cos_ptr(pass), *sp = tw->get_sin_ptr(pass);
+        const int nbr = 1 << pass;
+        const int h = nbr >> 1;
+        const int dn = nbr << 1;
+        const S *cp = tw->get_cos_ptr(pass);
+        const S *sp = tw->get_sin_ptr(pass);
         for (int i = 0; i < N; i += dn) {
-            const S *s1r = sf + i * C, *s2r = s1r + nbr * C, *s1i = s1r + h * C, *s2i = s1i + nbr * C;
-            S *dr = df + i * C, *di = dr + nbr * C;
-            const E e1 = fr_ld<S, C>(s1r), e2 = fr_ld<S, C>(s2r);              // extreme coefficients are real
-            fr_st<S, C>(dr, e1 + e2); fr_st<S, C>(di, e1 - e2);
-            fr_st<S, C>(dr + h * C, fr_ld<S, C>(s1r + h * C)); fr_st<S, C>(di + h * C, fr_ld<S, C>(s2r + h * C));
+            const S *s1r = sf + i * C;
+            const S *s2r = s1r + nbr * C;
+            const S *s1i = s1r + h * C;
+            const S *s2i = s1i + nbr * C;
+            S *dr = df + i * C;
+            S *di = dr + nbr * C;
+            // extreme coefficients are real
+            const E e1 = fr_ld<S, C>(s1r);
+            const E e2 = fr_ld<S, C>(s2r);
+            fr_st<S, C>(dr, e1 + e2);
+            fr_st<S, C>(di, e1 - e2);
+            fr_st<S, C>(dr + h * C, fr_ld<S, C>(s1r + h * C));
+            fr_st<S, C>(di + h * C, fr_ld<S, C>(s2r + h * C));
             int j = 1;
-            for (; j + KM <= h; j += KM) fr_fwd_pairs_l<S, C, KM>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di);
-            if constexpr (KM == 4) { if (j + 2 <= h) { fr_fwd_pairs_l<S, C, 2>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di); j += 2; } }
-            for (; j < h; ++j) fr_fwd_pairs_l<S, C, 1>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di);
+            for (; j + KM <= h; j += KM)
+                fr_fwd_pairs_l<S, C, KM>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di);
+            if constexpr (KM == 4) {
+                if (j + 2 <= h) {
+                    fr_fwd_pairs_l<S, C, 2>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di);
+                    j += 2;
+                }
+            }
+            for (; j < h; ++j)
+                fr_fwd_pairs_l<S, C, 1>(j, nbr, cp, sp, s1r, s1i, s2r, s2i, dr, di);
         }
-        S *t = df; df = sf; sf = t;
+        S *t = df;
+        df = sf;
+        sf = t;
     }
 }
-template <class S, int C, class TW>                                             // FFTReal<T>::do_ifft for T = C lanes of S, N >= 32
-inline void fr_ifft_lanes(S *f, S *x, int N, int nbr_bits, const int *lut, S *buffer_ptr, const TW *tw, bool do_scale) {
+
+// FFTReal<T>::do_ifft for T = C lanes of S, N >= 32
+template <class S, int C, class TW>
+inline void fr_ifft_lanes(S *_Nonnull f, S *_Nonnull x, int N, int nbr_bits, const int *_Nonnull lut, S *_Nonnull buffer_ptr,
+                          const TW *_Nonnull tw, bool do_scale) {
     constexpr int KM = 8 / C;
     using E = fr_v<S, C>;
     const S c2 = 2.0;
     const S mul = do_scale ? S(1) / (S)N : S(1);
-    S *sf = f, *df, *df_temp;
-    if (!(nbr_bits & 1)) { df = buffer_ptr; df_temp = x; }                     // the last 3 passes are fused (fr_ifft's parity rule): the
-    else                 { df = x; df_temp = buffer_ptr; }                     // passes >= 3 end in the scratch buffer, never in x
+    S *sf = f;
+    S *df;
+    S *df_temp;
+    // the last 3 passes are fused (fr_ifft's parity rule): the passes >= 3 end in the scratch buffer, never in x
+    if (!(nbr_bits & 1)) {
+        df = buffer_ptr;
+        df_temp = x;
+    } else {
+        df = x;
+        df_temp = buffer_ptr;
+    }
     for (int pass = nbr_bits - 1; pass >= 3; --pass) {
-        const int nbr = 1 << pass, h = nbr >> 1, dn = nbr << 1;
-        const S *cp = tw->get_cos_ptr(pass), *sp = tw->get_sin_ptr(pass);
+        const int nbr = 1 << pass;
+        const int h = nbr >> 1;
+        const int dn = nbr << 1;
+        const S *cp = tw->get_cos_ptr(pass);
+        const S *sp = tw->get_sin_ptr(pass);
         for (int i = 0; i < N; i += dn) {
-            const S *sr = sf + i * C, *si = sr + nbr * C;
-            S *d1r = df + i * C, *d2r = d1r + nbr * C, *d1i = d1r + h * C, *d2i = d1i + nbr * C;
-            const E e1 = fr_ld<S, C>(sr), e2 = fr_ld<S, C>(si);                // extreme coefficients are real (si[0] = sr[nbr])
-            fr_st<S, C>(d1r, e1 + e2); fr_st<S, C>(d2r, e1 - e2);
-            fr_st<S, C>(d1r + h * C, fr_ld<S, C>(sr + h * C) * c2); fr_st<S, C>(d2r + h * C, fr_ld<S, C>(si + h * C) * c2);
+            const S *sr = sf + i * C;
+            const S *si = sr + nbr * C;
+            S *d1r = df + i * C;
+            S *d2r = d1r + nbr * C;
+            S *d1i = d1r + h * C;
+            S *d2i = d1i + nbr * C;
+            // extreme coefficients are real (si[0] = sr[nbr])
+            const E e1 = fr_ld<S, C>(sr);
+            const E e2 = fr_ld<S, C>(si);
+            fr_st<S, C>(d1r, e1 + e2);
+            fr_st<S, C>(d2r, e1 - e2);
+            fr_st<S, C>(d1r + h * C, fr_ld<S, C>(sr + h * C) * c2);
+            fr_st<S, C>(d2r + h * C, fr_ld<S, C>(si + h * C) * c2);
             int j = 1;
-            for (; j + KM <= h; j += KM) fr_inv_pairs_l<S, C, KM>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i);
-            if constexpr (KM == 4) { if (j + 2 <= h) { fr_inv_pairs_l<S, C, 2>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i); j += 2; } }
-            for (; j < h; ++j) fr_inv_pairs_l<S, C, 1>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i);
+            for (; j + KM <= h; j += KM)
+                fr_inv_pairs_l<S, C, KM>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i);
+            if constexpr (KM == 4) {
+                if (j + 2 <= h) {
+                    fr_inv_pairs_l<S, C, 2>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i);
+                    j += 2;
+                }
+            }
+            for (; j < h; ++j)
+                fr_inv_pairs_l<S, C, 1>(j, nbr, cp, sp, sr, si, d1r, d1i, d2r, d2i);
         }
-        if (pass < nbr_bits - 1) { S *t = df; df = sf; sf = t; }
-        else { sf = df; df = df_temp; }
+        if (pass < nbr_bits - 1) {
+            S *t = df;
+            df = sf;
+            sf = t;
+        } else {
+            sf = df;
+            df = df_temp;
+        }
     }
     fr_inv_last3_l<S, C, KM>(sf, x, N, lut, mul);
 }
