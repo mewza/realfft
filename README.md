@@ -8,7 +8,11 @@
 
 <img width="849" height="282" alt="image" src="https://github.com/user-attachments/assets/c5590891-884c-4d63-8f17-e1174a521f28" />
 
-<b>NEW (v2.8):</b> Super optimized to match vDSP performance, and more accurate than Apple's vDSP comparing to DFT reference.
+<b>NEW (v3.0)</b> Proper credentials added to the Pascal reference that the method is based off. But has been since upgraded a little ;)
+       @reference fftreal.pas © 1999 Laurent de Soras e-mail: ldesoras@club-internet.fr
+  @location https://www.musicdsp.org/en/latest/Analysis/82-fft-classes-in-c-and-object-pascal.html  
+  
+<b>v2.8:</b> Super optimized to match vDSP performance, and more accurate than Apple's vDSP comparing to DFT reference.
                    Added shared tables to reduce footprint in multiple use within same code tree. Added
                    F2/D2/F4/D4 optimizations using vector F8/D8, same technique as for scalars F1/D1 before that,
                    pffft's style
