@@ -1,4 +1,4 @@
-<b>FFTReal 2.9   --  The most optimized and versatile simd entrinsics vector or scalar 
+<b>FFTReal v3.0   --  The most optimized and versatile simd entrinsics vector or scalar 
                      forward/inverse FFT real/complex transform developed by the inventor 
                      of MacAmp and Winamp<b>
 
