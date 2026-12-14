@@ -7,7 +7,7 @@
 <img width="1280" height="276" alt="image" src="https://github.com/user-attachments/assets/176be783-1690-4003-a5f6-2cecdb0ce218" />
 
 <img width="849" height="282" alt="image" src="https://github.com/user-attachments/assets/c5590891-884c-4d63-8f17-e1174a521f28" />
-
+ 
 <b>NEW (v3.0)</b> Proper credentials added to the Pascal reference that the method is based off. But has been since upgraded a little ;)
        @reference fftreal.pas © 1999 Laurent de Soras e-mail: ldesoras@club-internet.fr
   @location https://www.musicdsp.org/en/latest/Analysis/82-fft-classes-in-c-and-object-pascal.html  
