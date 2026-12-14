@@ -1,6 +1,6 @@
-<b>FFTReal v3.0   --  The most optimized and versatile simd entrinsics vector or scalar 
+<b>FFTReal v3.0</b>   --  The most optimized and versatile simd entrinsics vector or scalar 
                      forward/inverse FFT real/complex transform developed by the inventor 
-                     of MacAmp and Winamp<b>
+                     of MacAmp and Winamp
  
 <b>NEW (v3.0)</b> Proper credentials added to the Pascal reference that the method is based off. But has been since upgraded a little ;)
        @reference fftreal.pas © 1999 Laurent de Soras e-mail: ldesoras@club-internet.fr
