@@ -1,6 +1,6 @@
 /*-----------------------------------------------------------------------------*\
-**   FFTReal v2.9 -- Real/Complex Forward and Inverse Fast Fourier Transform   **
-**   © 2021-2026 Dmitry Boldyrev. All rights reserved.                       **
+**   FFTReal v3.0 -- Real/Complex Forward and Inverse Fast Fourier Transform   **
+**   © 2021-2026 Dmitry Boldyrev. All rights reserved.                         **
 **                                                                             **
 **   fftreal.h - Main include header                                           **
 **                                                                             **
@@ -18,8 +18,11 @@
 **        - Very small signal round-trip error                                 **
 **        - Sharing internal tables as way to save memory                      **
 **                                                                             **
-**    @contact  E-mail: subband@gmail.com or subband@protonmail.com            **
+**    @contact  e-mail: subband@gmail.com or subband@protonmail.com            **
 **    @home https://github.com/mewza/realfft/                                  **
+**    @reference fftreal.pas © 1999 Laurent de Soras ldesoras@club-internet.fr **
+**    @location https://www.musicdsp.org/en/latest/Analysis/82-fft-classes-    **
+**              in-c-and-object-pascal.html                                    **
 \*-----------------------------------------------------------------------------*/
 
 #pragma once
@@ -274,7 +277,7 @@ public:
     //      Output parameters:                                                    //
     //        - x: pointer on the destination array (frequencies)                 //
     //             in [0...N(x)] = interleaved format R0,I0,R1,I1,R2,I2,          //
-    // ========================================================================== //
+    // ======================x1==================================================== //
     
     void real_fft(const T*_Nonnull x, cmplxTT*_Nonnull y, bool do_scale = false)
     {
