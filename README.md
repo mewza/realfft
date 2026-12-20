@@ -11,8 +11,7 @@
                    F2/D2/F4/D4 optimizations using vector F8/D8, same technique as for scalars F1/D1 before that,
                    pffft's style
 
-How to reach me: 
-            Dmitry Boldyrev <subband@gmail.com>
+How to reach me:  Dmitry Boldyrev <subband@gmail.com>
 
 This is the best (fastest, most precise and best sounding) real FFT/iFFT transform available 
 in existence! I have gone through at least 10, and kept upgrading until I found this 
