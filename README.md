@@ -12,8 +12,7 @@
                    pffft's style
 
 How to reach me: 
-            Dmitry Boldyrev <subband@gmail.com> or 
-                            <subband@protonmail.com>
+            Dmitry Boldyrev <subband@gmail.com>
 
 This is the best (fastest, most precise and best sounding) real FFT/iFFT transform available 
 in existence! I have gone through at least 10, and kept upgrading until I found this 
