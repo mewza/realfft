@@ -2,7 +2,7 @@
                      forward/inverse FFT real/complex transform developed by the inventor 
                      of MacAmp and Winamp
  
-<b>NEW (v3.0)</b> Proper credentials added to the Pascal reference that the method is based off. But has been since upgraded a little.
+<b>NEW (v3.0)</b> Proper credentials added to the Pascal reference that the method is based off. But has been since upgraded quite a bit.
        @reference fftreal.pas © 1999 Laurent de Soras e-mail: ldesoras@club-internet.fr
   @location https://www.musicdsp.org/en/latest/Analysis/82-fft-classes-in-c-and-object-pascal.html  
   
